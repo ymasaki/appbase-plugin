@@ -1,0 +1,8 @@
+{
+  "name": "appbase",
+  "description": "The AppBase plugin for Claude Code: build and publish AppBase apps.",
+  "owner": { "name": "ymasaki", "url": "https://github.com/ymasaki" },
+  "plugins": [
+    { "name": "appbase", "source": "./", "description": "Build AppBase apps and publish them to an AppBase cloud.", "category": "development" }
+  ]
+}

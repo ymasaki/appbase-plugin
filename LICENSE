@@ -1,0 +1,52 @@
+AppBase Plugin License
+
+Copyright (c) 2026 ymasaki. All rights reserved except as granted below.
+
+"Software" means the contents of this repository, including the skill instructions, the
+scripts, the app template, the @appbase/sdk source and the AppSpec description.
+"AppBase Service" means the AppBase cloud service operated by or on behalf of the copyright
+holder. An "AppBase App" means an application built to run on the AppBase Service.
+
+1. Permission. You may use, copy and modify the Software, free of charge, solely to develop,
+   build, test, publish and operate AppBase Apps on the AppBase Service, including with AI
+   coding agents such as Claude Code or Codex.
+
+2. Apps. You may include the app template and the @appbase/sdk source, modified or not, in your
+   AppBase Apps and distribute them as part of those apps. You own the code you write for your
+   apps.
+
+3. Restrictions. You may not, without the copyright holder's prior written permission:
+   (a) use the Software, or the AppSpec format or API it describes, to build, operate or offer a
+       service, runtime or platform that runs AppBase Apps or competes with the AppBase Service;
+   (b) distribute the Software, or any modified version of it, other than as permitted in
+       section 2;
+   (c) sell, sublicense or rent the Software; or
+   (d) remove this license or the copyright notice.
+
+4. Trademarks. This license grants no right to use the name "AppBase" or any related name or
+   logo, except to truthfully describe that your app runs on the AppBase Service.
+
+5. Service terms. Use of the AppBase Service itself is governed by its own terms, which may
+   include fees. This license does not grant access to the AppBase Service or to any account.
+
+6. Termination. These permissions end automatically if you breach this license. On
+   termination you must stop using the Software, except for copies included in AppBase Apps
+   you distributed before termination in compliance with section 2.
+
+7. No warranty. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+   PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE COPYRIGHT HOLDER BE LIABLE FOR
+   ANY CLAIM, DAMAGES OR OTHER LIABILITY ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+   OR ITS USE.
+
+---
+
+日本語の要約（参考。内容は上の英文が正本です）
+
+- AppBase のサービスで動くアプリを作る・試す・公開する・運用する目的に限り、無償で使用・複製・改変できます
+  （Claude Code や Codex などの AI での利用を含みます）。
+- ひな形と @appbase/sdk は、そのアプリの一部として同梱・配布できます。アプリのために書いたコードは利用者のものです。
+- AppBase のアプリを動かすサービスや、AppBase と競合するサービスを作る・提供するための利用、
+  上記以外の再配布・販売・再許諾は、書面による許可がない限りできません。
+- 「AppBase」の名前やロゴを使う権利は含みません。サービスの利用には別途サービスの条件（有料の場合を含む）が適用されます。
+- 無保証です。

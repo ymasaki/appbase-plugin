@@ -1,0 +1,79 @@
+# 初期セットアップ
+
+AppBase のクラウドでアプリを作って公開するまでに、一度だけ行う準備。上から順に、終わっているものは飛ばす。
+AI はこの手順を利用者に案内する。**パスワード・認証アプリのコード・トークンを利用者に聞かない。**
+
+## 1. AppBase のアカウント（利用者がブラウザで行う）
+
+AppBase は招待制。会社（テナント）ごとに運用者が用意したクラウドがあり、その会社のメンバーになって初めて使える。
+
+1. **運用者に、登録を許可するメールアドレスとして自分のアドレスを追加してもらう。**
+   AppBase の共有ログイン（Cognito）は、許可されたアドレスでしか新しく登録できない。
+2. **会社の最高管理者から「組織への招待リンク」をもらう。** 管理画面の「組織」→「メンバーを招待」で作れる（7 日間・1 回だけ有効）。
+3. 招待リンクを開き、表示名を入れて「登録・ログインへ進む」。許可されたメールアドレスでアカウントを登録する。
+   メールの確認コードと、認証アプリ（Google Authenticator など）による二段階認証の設定が必要。
+4. 登録が終わると、その会社の管理画面（`https://www.<domain>/`）に入れる。`<domain>` を控えておく。
+
+ゲスト（社外の人）は管理画面に入れないため、公開もできない。メンバーとして招待してもらう。
+
+## 2. 使うアプリ ID（運用者に依頼する）
+
+クラウドは、運用者が登録したアプリ ID だけを配信する（アプリごとにホスト名と証明書が要るため）。新しいアプリを作る前に、次を運用者に依頼する。
+
+```
+AppBase クラウドへのアプリ ID の登録をお願いします。
+- 会社: <管理画面のアドレス https://www.<domain>/>
+- アプリ ID: <英小文字で始まり、英小文字・数字・_ だけ。63 文字まで。www 不可。例: expense_request>
+- 何のアプリか: <1 行>
+```
+
+登録されると `appbase.mjs apps` に出る。最初に公開した人がそのアプリのオーナーになる。
+
+## 3. 道具（この PC）
+
+| 道具 | 確かめ方 | 入れ方 |
+|---|---|---|
+| Node.js 20 以上（npm を含む） | `node --version` | https://nodejs.org の LTS、または `brew install node` / `winget install OpenJS.NodeJS.LTS` |
+| git | `git --version` | macOS は `xcode-select --install`、Windows は https://git-scm.com |
+| Claude Code または Codex | `claude --version` / `codex --version` | 各製品の案内 |
+
+Rust・AWS の CLI・AppBase の Mac アプリは要らない。
+
+## 4. プラグインを入れる
+
+Claude Code:
+
+```sh
+claude plugin marketplace add ymasaki/appbase-plugin
+claude plugin install appbase@appbase
+```
+
+Codex:
+
+```sh
+codex plugin marketplace add ymasaki/appbase-plugin
+codex plugin add appbase@appbase
+```
+
+入れたら Claude Code / Codex を起動し直す。更新は README の「更新」を見る。
+
+## 5. ログイン（端末の承認）
+
+Claude Code / Codex に「AppBase にログインして」と頼むと、AI が次を実行する。
+
+```sh
+node "<skill>/scripts/appbase.mjs" login-start https://www.<domain>
+node "<skill>/scripts/appbase.mjs" login-wait
+```
+
+表示されたアドレスをブラウザで開き、AppBase にログインして、照合コードが同じことを確かめて「承認する」を押す。
+7 日間有効。管理画面の「アカウント設定」→「端末のログイン」で一覧と取り消しができる。
+
+## 6. 確かめる
+
+```sh
+node "<skill>/scripts/appbase.mjs" whoami   # 名前・会社・サービスが出る
+node "<skill>/scripts/appbase.mjs" apps     # 登録してもらったアプリ ID が出る
+```
+
+ここまでできたら、Claude Code / Codex に「AppBase で〜のアプリを作って」と頼めばよい。

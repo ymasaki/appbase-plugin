@@ -1,0 +1,8 @@
+id: __APP_ID__
+name: __APP_NAME__
+format: 0
+roles:
+  - id: member
+    name: メンバー
+  - id: admin
+    name: 管理者

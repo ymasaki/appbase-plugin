@@ -1,0 +1,9 @@
+:root { font-family: -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; color: #1f2933; }
+body { margin: 0; background: #f6f7f9; font-size: 14px; }
+header { display: flex; justify-content: space-between; align-items: center; padding: 14px 24px; background: #fff; border-bottom: 1px solid #e5e7eb; }
+h1 { font-size: 18px; margin: 0; }
+main { padding: 20px 24px; }
+.env { margin-left: 8px; font-size: 11px; background: #f59e0b; color: #fff; padding: 2px 6px; border-radius: 4px; vertical-align: middle; }
+.muted { color: #6b7280; }
+button { font: inherit; border: 0; border-radius: 6px; padding: 7px 14px; background: #2563eb; color: #fff; cursor: pointer; }
+button.link { background: none; color: #2563eb; padding: 0; }
