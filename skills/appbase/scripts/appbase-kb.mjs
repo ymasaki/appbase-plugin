@@ -1,0 +1,573 @@
+#!/usr/bin/env node
+// AppBase tenant-wide knowledge base CLI (#257, docs/design/knowledge-base/02.md §4.3).
+// Node.js 20+ only, no external packages.
+//
+//   appbase-kb.mjs login <https://www.<domain>> --token <abk_...>   save token to ~/.config/appbase/knowledge.json (0600)
+//   appbase-kb.mjs spaces                                           list readable spaces
+//   appbase-kb.mjs tree <space> [--prefix <p>] [--limit <n>]        list directory index
+//   appbase-kb.mjs search [--q <text>] [--space <s>] [--tag <t>]    search documents
+//   appbase-kb.mjs read <space/path> [--offset <n>] [--limit <n>]   read document (range API for >256 KiB)
+//   appbase-kb.mjs push <local-file> <space/path> [--message <m>] [--source <ref>]
+//   appbase-kb.mjs pull <space[/prefix]> <local-dir>
+//
+// Credentials live in ~/.config/appbase/knowledge.json (mode 0600). Token is never printed.
+import { createHash } from 'node:crypto';
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  writeFileSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, parse, relative, resolve, sep } from 'node:path';
+
+const API = '/knowledge-api/v1';
+const MAX_DOC_BYTES = 10 * 1024 * 1024;
+const INLINE_MAX = 48 * 1024;
+const MAX_JSON_BODY = 60 * 1024;
+const PULL_CHUNK = 512 * 1024;
+const STATE_FILE = '.appbase-kb.json';
+
+const CONFIG_DIR = process.env.APPBASE_CONFIG_DIR || join(homedir(), '.config', 'appbase');
+const CREDS_PATH = join(CONFIG_DIR, 'knowledge.json');
+
+class Fail extends Error {}
+const sha256 = (buf) => createHash('sha256').update(buf).digest('hex');
+
+function parseArgs(argv) {
+  const pos = [];
+  const opts = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith('--')) {
+      const k = a.slice(2);
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith('--')) {
+        opts[k] = next;
+        i++;
+      } else {
+        opts[k] = true;
+      }
+    } else {
+      pos.push(a);
+    }
+  }
+  return { pos, opts };
+}
+
+function loadCreds(siteOverride) {
+  if (!existsSync(CREDS_PATH)) {
+    throw new Fail('ナレッジベースにログインしていません。`appbase-kb.mjs login https://www.<domain> --token <abk_...>` を実行してください。');
+  }
+  const data = JSON.parse(readFileSync(CREDS_PATH, 'utf8'));
+  const site = (siteOverride || process.env.APPBASE_SITE || data.default_site || '').replace(/\/+$/, '');
+  const entry = data.sites?.[site];
+  if (!site || !entry?.token) {
+    throw new Fail(`サイト ${site || '(未指定)'} のトークンが見つかりません。`);
+  }
+  return { site, token: entry.token };
+}
+
+function saveCreds(site, token) {
+  const cleanSite = site.replace(/\/+$/, '');
+  if (!/^https?:\/\/[^/\s]+$/.test(cleanSite)) {
+    throw new Fail('サイト URL は https://www.<domain> の形式で指定してください。');
+  }
+  if (!token || !token.startsWith('abk_')) {
+    throw new Fail('トークンは abk_ で始まるナレッジトークンを指定してください。');
+  }
+  mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
+  let data = { default_site: cleanSite, sites: {} };
+  if (existsSync(CREDS_PATH)) {
+    try { data = JSON.parse(readFileSync(CREDS_PATH, 'utf8')); } catch {}
+  }
+  data.default_site = cleanSite;
+  data.sites = data.sites || {};
+  data.sites[cleanSite] = { token, saved_at: new Date().toISOString() };
+  writeFileSync(CREDS_PATH, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
+  chmodSync(CREDS_PATH, 0o600);
+}
+
+async function reqJson(creds, method, path, body) {
+  const headers = {
+    Authorization: `Bearer ${creds.token}`,
+    Accept: 'application/json',
+  };
+  let payload;
+  if (body !== undefined) {
+    payload = JSON.stringify(body);
+    headers['Content-Type'] = 'application/json';
+  }
+  const res = await fetch(`${creds.site}${API}${path}`, {
+    method,
+    headers,
+    body: payload,
+  });
+  const text = await res.text();
+  let json = null;
+  try { json = text ? JSON.parse(text) : null; } catch {}
+  if (!res.ok) {
+    const msg = json?.message || json?.error || text || `HTTP ${res.status}`;
+    const err = new Fail(`${method} ${path} failed (${res.status}): ${msg}`);
+    err.status = res.status;
+    err.body = json;
+    throw err;
+  }
+  return json;
+}
+
+function splitSpacePath(spec) {
+  const clean = spec.replace(/^\/+/, '');
+  const idx = clean.indexOf('/');
+  if (idx <= 0 || idx === clean.length - 1) {
+    throw new Fail(`space/path の形式で指定してください（例: strategy/fy2026.md）: ${spec}`);
+  }
+  return { space: clean.slice(0, idx), docPath: clean.slice(idx + 1) };
+}
+
+function encodeDocPath(docPath) {
+  return docPath.split('/').map(encodeURIComponent).join('/');
+}
+
+function tryLstat(p) {
+  try {
+    return lstatSync(p);
+  } catch (e) {
+    if (e && e.code === 'ENOENT') return null;
+    throw e;
+  }
+}
+
+function loadState(dir) {
+  const realBase = realpathSync(dir);
+  const p = ensureNoSymlinksAndInside(realBase, STATE_FILE);
+  const st = tryLstat(p);
+  if (!st) return { version: 1, files: {} };
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Fail(`状態ファイルが不正またはシンボリックリンクです: ${p}`);
+  }
+  try {
+    const d = JSON.parse(readFileSync(p, 'utf8'));
+    return { version: 1, files: d.files || {} };
+  } catch {
+    return { version: 1, files: {} };
+  }
+}
+
+function saveState(dir, state) {
+  const realBase = realpathSync(dir);
+  const dest = ensureNoSymlinksAndInside(realBase, STATE_FILE);
+  const tmpName = `${STATE_FILE}.tmp.${process.pid}.${Date.now()}`;
+  const tmpPath = ensureNoSymlinksAndInside(realBase, tmpName);
+  writeFileSync(tmpPath, JSON.stringify(state, null, 2) + '\n', { mode: 0o600 });
+  renameSync(tmpPath, dest);
+}
+
+function ensureNoSymlinksInAbsolutePath(absPath) {
+  const { root } = parse(absPath);
+  const rest = absPath.slice(root.length).split(sep).filter(Boolean);
+  let cur = root;
+  for (let i = 0; i < rest.length; i++) {
+    cur = join(cur, rest[i]);
+    // macOS standard top-level symlinks (/tmp -> /private/tmp, /var -> /private/var, /etc -> /private/etc)
+    if (process.platform === 'darwin' && i === 0 && (cur === '/tmp' || cur === '/var' || cur === '/etc')) {
+      continue;
+    }
+    const st = tryLstat(cur);
+    if (st && st.isSymbolicLink()) {
+      throw new Fail(`シンボリックリンクを検出したため拒否しました: ${cur}`);
+    }
+  }
+}
+
+function resolvePushContext(localFile, abs, key, docPath) {
+  // 0. Check every component of abs BEFORE any state lookup or file read (R864-F2).
+  ensureNoSymlinksInAbsolutePath(abs);
+
+  // 1. Walk upward to locate an enclosing .appbase-kb.json whose relative path matches docPath (R864-F4).
+  let cur = dirname(abs);
+  const root = parse(cur).root;
+  let matchingRootWithoutEntry = null;
+  while (true) {
+    const statePath = join(cur, STATE_FILE);
+    const st = tryLstat(statePath);
+    if (st) {
+      if (st.isSymbolicLink() || !st.isFile()) {
+        throw new Fail(`状態ファイルが不正またはシンボリックリンクです: ${statePath}`);
+      }
+      const rel = relative(cur, abs).split(sep).join('/');
+      if (rel === docPath) {
+        ensureNoSymlinksAndInside(cur, rel);
+        const state = loadState(cur);
+        if (state.files[key]) {
+          return { stateDir: cur, state, tracked: state.files[key], canTrack: true };
+        }
+        if (!matchingRootWithoutEntry) {
+          matchingRootWithoutEntry = { stateDir: cur, state };
+        }
+      }
+    }
+    if (cur === root) break;
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  if (matchingRootWithoutEntry) {
+    return {
+      stateDir: matchingRootWithoutEntry.stateDir,
+      state: matchingRootWithoutEntry.state,
+      tracked: null,
+      canTrack: true,
+    };
+  }
+
+  // 2. If trailing segments match docPath (e.g. team/report.md -> hr/team/report.md), anchor sync root
+  //    above those segments so subsequent pushes of the same file track rev cleanly (R863-F3).
+  const segCount = docPath.split('/').length;
+  let candidateRoot = abs;
+  for (let i = 0; i < segCount; i++) {
+    candidateRoot = dirname(candidateRoot);
+  }
+  const relFromCandidate = relative(candidateRoot, abs).split(sep).join('/');
+  if (relFromCandidate === docPath) {
+    ensureNoSymlinksAndInside(candidateRoot, relFromCandidate);
+    return { stateDir: candidateRoot, state: loadState(candidateRoot), tracked: null, canTrack: true };
+  }
+
+  // 3. Standalone / aliased source file (e.g. draft.md -> hr/report.md): one-shot push, never saves
+  //    tracking state under the destination filename so another file cannot inherit rev (R863-F1).
+  return { stateDir: null, state: null, tracked: null, canTrack: false };
+}
+
+function ensureNoSymlinksAndInside(baseDir, relPath) {
+  if (!relPath || relPath.startsWith('/') || relPath.includes('\0')) {
+    throw new Fail(`不正な相対パスです: ${relPath}`);
+  }
+  const parts = relPath.split('/');
+  if (parts.some((p) => !p || p === '.' || p === '..')) {
+    throw new Fail(`ディレクトリ外を指すパスは拒否します: ${relPath}`);
+  }
+  const baseStat = tryLstat(baseDir);
+  if (!baseStat || baseStat.isSymbolicLink() || !baseStat.isDirectory()) {
+    throw new Fail(`同期先ディレクトリがシンボリックリンクまたは不正です: ${baseDir}`);
+  }
+  const realBase = realpathSync(baseDir);
+  let cur = realBase;
+  for (const part of parts) {
+    cur = join(cur, part);
+    const st = tryLstat(cur);
+    if (st && st.isSymbolicLink()) {
+      throw new Fail(`シンボリックリンクを検出したため拒否しました: ${relPath}`);
+    }
+  }
+  const target = resolve(realBase, relPath);
+  const rel = relative(realBase, target);
+  if (rel.startsWith('..') || rel === '' || rel.includes(`..${sep}`)) {
+    throw new Fail(`同期先ディレクトリ外への書き込みを拒否しました: ${relPath}`);
+  }
+  return target;
+}
+
+async function fetchFullDocument(creds, docId, rev, expectedSha) {
+  const chunks = [];
+  let offset = 0;
+  while (true) {
+    const slice = await reqJson(
+      creds,
+      'GET',
+      `/content/${encodeURIComponent(docId)}/${rev}?offset=${offset}&limit=${PULL_CHUNK}`,
+    );
+    if (slice.doc_id !== docId || slice.rev !== rev) {
+      throw new Fail(`範囲読み取り中に版が食い違いました（${docId} rev ${rev}）`);
+    }
+    chunks.push(Buffer.from(slice.text, 'utf8'));
+    if (!slice.has_more) break;
+    if (typeof slice.next_offset !== 'number' || slice.next_offset <= offset) {
+      throw new Fail('範囲読み取りのオフセットが進みませんでした');
+    }
+    offset = slice.next_offset;
+  }
+  const full = Buffer.concat(chunks);
+  const actualSha = sha256(full);
+  if (expectedSha && actualSha !== expectedSha) {
+    throw new Fail(`SHA-256 が一致しません（期待: ${expectedSha}, 実際: ${actualSha}）`);
+  }
+  return full;
+}
+
+async function cmdSpaces(creds) {
+  const res = await reqJson(creds, 'GET', '/spaces');
+  for (const s of res.spaces || []) {
+    console.log(`${s.space_id}\t[${s.role}]\t${s.name}\t${s.description || ''}`);
+  }
+}
+
+async function cmdTree(creds, pos, opts) {
+  const space = pos[0];
+  if (!space) throw new Fail('space を指定してください。');
+  const qs = new URLSearchParams({ space });
+  if (opts.prefix) qs.set('prefix', String(opts.prefix));
+  if (opts.limit) qs.set('limit', String(opts.limit));
+  const res = await reqJson(creds, 'GET', `/tree?${qs}`);
+  for (const item of res.items || []) {
+    console.log(`${item.path}\trev=${item.rev}\t${item.size_bytes}B\t[${item.freshness_status}]\t${item.title}`);
+  }
+}
+
+async function cmdSearch(creds, opts) {
+  const qs = new URLSearchParams();
+  if (opts.q) qs.set('q', String(opts.q));
+  if (opts.space) qs.set('space', String(opts.space));
+  if (opts.tag) qs.set('tag', String(opts.tag));
+  if (opts.limit) qs.set('limit', String(opts.limit));
+  const res = await reqJson(creds, 'GET', `/search?${qs}`);
+  for (const item of res.items || []) {
+    console.log(`${item.space_id}/${item.path}\trev=${item.rev}\t${item.title}\t${item.summary || ''}`);
+  }
+}
+
+async function cmdRead(creds, pos, opts) {
+  if (!pos[0]) throw new Fail('space/path を指定してください。');
+  const { space, docPath } = splitSpacePath(pos[0]);
+  const res = await reqJson(creds, 'GET', `/docs/${encodeURIComponent(space)}/${encodeDocPath(docPath)}?inline=1`);
+  const doc = res.doc || res;
+  const inlineContent = typeof res.content === 'string' ? res.content : null;
+  if (inlineContent !== null && !opts.offset && !opts.limit) {
+    process.stdout.write(inlineContent);
+    return;
+  }
+  if (opts.offset || opts.limit) {
+    const qs = new URLSearchParams();
+    if (opts.offset) qs.set('offset', String(opts.offset));
+    if (opts.limit) qs.set('limit', String(opts.limit));
+    const slice = await reqJson(creds, 'GET', `/content/${encodeURIComponent(doc.doc_id)}/${doc.rev}?${qs}`);
+    process.stdout.write(slice.text);
+    return;
+  }
+  const full = await fetchFullDocument(creds, doc.doc_id, doc.rev, doc.content_sha256);
+  process.stdout.write(full);
+}
+
+async function cmdPush(creds, pos, opts) {
+  const [localFile, target] = pos;
+  if (!localFile || !target) throw new Fail('使い方: appbase-kb.mjs push <local-file> <space/path>');
+  const { space, docPath } = splitSpacePath(target);
+  const abs = resolve(localFile);
+  const key = `${space}/${docPath}`;
+  // Establish sync root and verify all symlink boundaries BEFORE reading the file (R863-F2).
+  const { stateDir, state, tracked, canTrack } = resolvePushContext(localFile, abs, key, docPath);
+  const st = tryLstat(abs);
+  if (!st || st.isSymbolicLink() || !st.isFile()) {
+    throw new Fail(`通常ファイルではありません: ${localFile}`);
+  }
+  const bytes = readFileSync(abs);
+  if (bytes.byteLength > MAX_DOC_BYTES) {
+    throw new Fail(`ファイルサイズが上限（10 MiB）を超えています: ${bytes.byteLength} bytes`);
+  }
+  // Validate UTF-8 and no NUL
+  let text;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    throw new Fail('UTF-8 として読めないファイルです。');
+  }
+  if (bytes.includes(0)) throw new Fail('NUL バイトを含むファイルは保存できません。');
+
+  const expectedDocId = tracked?.doc_id ?? null;
+  const expectedRev = tracked?.rev ?? 0;
+
+  let result;
+  const inlinePayload = {
+    content: text,
+    expected_doc_id: expectedDocId,
+    expected_rev: expectedRev,
+    source_ref: opts.source || undefined,
+    commit_message: opts.message || undefined,
+  };
+  const inlineSize = Buffer.byteLength(JSON.stringify(inlinePayload), 'utf8');
+  if (bytes.byteLength <= INLINE_MAX && inlineSize <= MAX_JSON_BODY) {
+    result = await reqJson(creds, 'PUT', `/docs/${encodeURIComponent(space)}/${encodeDocPath(docPath)}`, inlinePayload);
+  } else {
+    const sha = sha256(bytes);
+    const reserved = await reqJson(creds, 'POST', '/uploads', {
+      space,
+      path: docPath,
+      size_bytes: bytes.byteLength,
+      content_sha256: sha,
+      expected_doc_id: expectedDocId,
+      expected_rev: expectedRev,
+    });
+    if (reserved.status === 'unchanged') {
+      console.log(`unchanged ${space}/${docPath} (doc_id=${reserved.doc_id}, rev=${reserved.rev})`);
+      return;
+    }
+    const isLocal = reserved.upload_url.startsWith('/') || reserved.upload_url.startsWith(creds.site);
+    const putUrl = reserved.upload_url.startsWith('/') ? `${creds.site}${reserved.upload_url}` : reserved.upload_url;
+    const putHeaders = {
+      'Content-Type': 'text/markdown; charset=utf-8',
+      ...(reserved.upload_headers || {}),
+      ...(isLocal ? { Authorization: `Bearer ${creds.token}` } : {}),
+    };
+    const putRes = await fetch(putUrl, { method: 'PUT', headers: putHeaders, body: bytes });
+    if (!putRes.ok) {
+      throw new Fail(`本文アップロードに失敗しました（${putRes.status}）`);
+    }
+    result = await reqJson(creds, 'PUT', `/docs/${encodeURIComponent(space)}/${encodeDocPath(docPath)}`, {
+      blob_id: reserved.blob_id,
+      expected_doc_id: expectedDocId,
+      expected_rev: expectedRev,
+      source_ref: opts.source || undefined,
+      commit_message: opts.message || undefined,
+    });
+  }
+  const doc = result.doc || result;
+  if (canTrack && stateDir && state) {
+    state.files[key] = {
+      doc_id: doc.doc_id,
+      space,
+      path: doc.path || docPath,
+      rev: doc.rev,
+      content_sha256: doc.content_sha256 || sha256(bytes),
+    };
+    saveState(stateDir, state);
+  }
+  console.log(`pushed ${space}/${doc.path || docPath} (doc_id=${doc.doc_id}, rev=${doc.rev})`);
+}
+
+async function cmdPull(creds, pos) {
+  const [target, localDir] = pos;
+  if (!target || !localDir) throw new Fail('使い方: appbase-kb.mjs pull <space[/prefix]> <local-dir>');
+  const clean = target.replace(/^\/+/, '');
+  const slash = clean.indexOf('/');
+  const space = slash === -1 ? clean : clean.slice(0, slash);
+  const prefix = slash === -1 ? '' : clean.slice(slash + 1);
+
+  const absDir = resolve(localDir);
+  const preStat = tryLstat(absDir);
+  if (preStat && (preStat.isSymbolicLink() || !preStat.isDirectory())) {
+    throw new Fail(`同期先ディレクトリがシンボリックリンクまたは不正です: ${localDir}`);
+  }
+  if (!preStat) {
+    mkdirSync(absDir, { recursive: true });
+  }
+  const baseStat = tryLstat(absDir);
+  if (!baseStat || baseStat.isSymbolicLink() || !baseStat.isDirectory()) {
+    throw new Fail(`同期先ディレクトリが不正です: ${localDir}`);
+  }
+
+  // Fetch complete remote listing
+  const remote = [];
+  let after = '';
+  while (true) {
+    const qs = new URLSearchParams({ space, limit: '200' });
+    if (prefix) qs.set('prefix', prefix);
+    if (after) qs.set('after', after);
+    const page = await reqJson(creds, 'GET', `/tree?${qs}`);
+    remote.push(...(page.items || []));
+    const next = page.next ?? page.next_after;
+    if (!next) break;
+    after = next;
+  }
+
+  // Pre-flight collision check (case-insensitive + Unicode NFC & NFD) before ANY write!
+  const seenNfc = new Map();
+  const seenNfd = new Map();
+  for (const item of remote) {
+    ensureNoSymlinksAndInside(absDir, item.path);
+    const nfcKey = item.path.normalize('NFC').toLowerCase();
+    const nfdKey = item.path.normalize('NFD').toLowerCase();
+    if (seenNfc.has(nfcKey) || seenNfd.has(nfdKey)) {
+      const other = seenNfc.get(nfcKey) || seenNfd.get(nfdKey);
+      throw new Fail(`同期先で同じファイル名になる衝突を検出したため全体を停止しました: "${other}" と "${item.path}"`);
+    }
+    seenNfc.set(nfcKey, item.path);
+    seenNfd.set(nfdKey, item.path);
+  }
+
+  const state = loadState(absDir);
+  const skipped = [];
+  let written = 0;
+
+  for (const item of remote) {
+    const key = `${space}/${item.path}`;
+    const dest = ensureNoSymlinksAndInside(absDir, item.path);
+    const tracked = state.files[key];
+
+    if (tryLstat(dest)) {
+      const curHash = sha256(readFileSync(dest));
+      if (!tracked || tracked.doc_id !== item.doc_id || tracked.path !== item.path) {
+        skipped.push(`${item.path} (未追跡の既存ファイルを保護)`);
+        continue;
+      }
+      if (curHash !== tracked.content_sha256) {
+        skipped.push(`${item.path} (手元で変更された未送信原稿を保護)`);
+        continue;
+      }
+      if (tracked.rev === item.rev && curHash === item.content_sha256) {
+        continue;
+      }
+    }
+
+    const res = await reqJson(creds, 'GET', `/docs/${encodeURIComponent(space)}/${encodeDocPath(item.path)}?inline=1`);
+    const doc = res.doc || res;
+    const inlineContent = typeof res.content === 'string' ? res.content : null;
+    let full;
+    if (inlineContent !== null) {
+      full = Buffer.from(inlineContent, 'utf8');
+      if (sha256(full) !== doc.content_sha256) {
+        throw new Fail(`SHA-256 不一致: ${item.path}`);
+      }
+    } else {
+      full = await fetchFullDocument(creds, doc.doc_id, doc.rev, doc.content_sha256);
+    }
+    mkdirSync(dirname(dest), { recursive: true });
+    writeFileSync(dest, full);
+    state.files[key] = {
+      doc_id: doc.doc_id,
+      space,
+      path: item.path,
+      rev: doc.rev,
+      content_sha256: doc.content_sha256,
+    };
+    written++;
+  }
+
+  saveState(absDir, state);
+  console.log(`pulled ${written} file(s) into ${absDir}`);
+  if (skipped.length) {
+    console.log('保護対象（上書きせず残しました）:');
+    for (const s of skipped) console.log(`  - ${s}`);
+  }
+}
+
+async function main() {
+  const { pos, opts } = parseArgs(process.argv.slice(2));
+  const cmd = pos[0];
+  const rest = pos.slice(1);
+  if (!cmd || cmd === 'help' || opts.help) {
+    console.log('使い方: appbase-kb.mjs <login|spaces|tree|search|read|push|pull> ...');
+    return;
+  }
+  if (cmd === 'login') {
+    saveCreds(rest[0], opts.token);
+    console.log(`トークンを保存しました: ${CREDS_PATH}`);
+    return;
+  }
+  const creds = loadCreds(opts.site);
+  if (cmd === 'spaces') await cmdSpaces(creds);
+  else if (cmd === 'tree') await cmdTree(creds, rest, opts);
+  else if (cmd === 'search') await cmdSearch(creds, opts);
+  else if (cmd === 'read') await cmdRead(creds, rest, opts);
+  else if (cmd === 'push') await cmdPush(creds, rest, opts);
+  else if (cmd === 'pull') await cmdPull(creds, rest);
+  else throw new Fail(`不明なコマンドです: ${cmd}`);
+}
+
+main().catch((e) => {
+  console.error(e instanceof Fail ? e.message : String(e));
+  process.exit(1);
+});

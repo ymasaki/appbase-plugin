@@ -3,12 +3,13 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
+import { gzipSync } from 'node:zlib';
 
 const plugin = process.env.PLUGIN_DIR;
 assert(plugin, 'PLUGIN_DIR (the output of scripts/build-plugin.sh) is required');
@@ -16,9 +17,11 @@ const script = join(plugin, 'skills/appbase/scripts/appbase.mjs');
 const run = promisify(execFile);
 const sha = (data) => createHash('sha256').update(data).digest('hex');
 const TOKEN = 'tok_' + 'x'.repeat(40);
+// The plugin update check reads GitHub; only the test written for it turns it on (against a local double).
+process.env.APPBASE_NO_UPDATE_CHECK = '1';
 
 function server() {
-  const state = { unfinished: true, approved: false, uploads: {}, objects: {}, staged: [], promoted: 0, stageStatus: 200, promoteStatus: 200, resumeStatus: 200, seen: [] };
+  const state = { unfinished: true, approved: false, uploads: {}, objects: {}, builds: {}, sources: {}, staged: [], promoted: 0, buildStatus: 200, stageStatus: 200, promoteStatus: 200, resumeStatus: 200, seen: [] };
   const srv = createServer(async (req, res) => {
     const chunks = [];
     for await (const c of req) chunks.push(c);
@@ -26,6 +29,14 @@ function server() {
     const url = new URL(req.url, 'http://x');
     const send = (status, body) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(body === undefined ? '' : JSON.stringify(body)); };
     state.seen.push(`${req.method} ${url.pathname}`);
+    if (url.pathname.startsWith('/s3-get/') && req.method === 'GET') {
+      const key = url.pathname.slice(8);
+      const buf = state.sources[key];
+      if (!buf) return send(404, { error: 'NoSuchKey' });
+      res.writeHead(200, { 'content-type': 'application/gzip' });
+      res.end(buf);
+      return;
+    }
     if (url.pathname.startsWith('/s3/')) {
       const key = url.pathname.slice(4);
       const upload = state.uploads[key];
@@ -46,24 +57,91 @@ function server() {
     if (req.headers.authorization !== `Bearer ${TOKEN}`) return send(401, { error: { code: 'unauthorized', message: 'ログインが必要です' } });
     if (path === '/token' && req.method === 'DELETE') return send(204);
     if (path === '/me') return send(200, { user: 'ann', name: 'Ann', tenant: 'acme', service: 'https://www.example/', expires_at: '2099-01-01' });
-    if (path === '/apps') return send(200, { apps: [{ app: 'demo_app', owner: null, environments: {}, urls: {} }] });
-    if (path === '/check') return send(200, { ok: Boolean(body.spec['app.yaml']), app: 'demo_app', errors: [], warnings: [] });
+    if (path === '/apps') {
+      if (state.appPages) return send(200, state.appPages[url.searchParams.get('cursor') || '']);
+      return send(200, { apps: [{ app: 'demo_app', owner: null, environments: {}, urls: {} }] });
+    }
+    if (path === '/check') {
+      state.lastCheck = body;
+      if (state.checkOverride) return send(200, state.checkOverride(body));
+      return send(200, { ok: Boolean(body.spec['app.yaml']), app: 'demo_app', errors: [], warnings: [], rights: { roles: [], findings: [{ level: 'check', text: '部長は、ほかの人の経費申請もすべて見られます' }, { level: 'error', text: '「承認する」は部長に許されていますが、部長は経費申請を見られないため実行できません' }] }, rights_text: '部長（manager）\n  経費申請: 見られる: すべて\n' });
+    }
     if (path === '/uploads') {
       const key = `acme/_uploads/u${Object.keys(state.uploads).length}.json`;
       state.uploads[key] = { ...body, id: `id-${key}` };
       return send(200, { upload_id: `id-${key}`, method: 'PUT', url: `http://127.0.0.1:${srv.address().port}/s3/${key}`, headers: { 'content-length': String(body.size), 'content-type': 'application/json', 'if-none-match': '*', 'x-amz-checksum-sha256': Buffer.from(body.sha256, 'hex').toString('base64') }, expires_at: '2099' });
     }
+    if (path === '/apps/demo_app/builds' && req.method === 'POST') {
+      if (state.buildStatus !== 200) return send(state.buildStatus, state.buildBody);
+      const [key, upload] = Object.entries(state.uploads).find(([, u]) => u.id === body.upload_id);
+      const rawBytes = state.objects[key];
+      const source = JSON.parse(rawBytes);
+      const sourceId = sha(rawBytes);
+      const candId = `cand-${Object.keys(state.builds).length + 1}`;
+      const buildId = sha(`built:${sourceId}`);
+      state.sources[sourceId] = gzipSync(rawBytes);
+      state.builds[candId] = { upload, source, sourceId, buildId, toolchain: source.toolchain };
+      const docCheck = state.buildDocCheck ?? (source.docs?.['app.md'] ? {
+        doc_count: Object.keys(source.docs).length,
+        floor: {
+          has_app_md: true,
+          has_template_marker: source.docs['app.md'].includes('<!-- appbase-doc-template -->'),
+          has_overview_content: !source.docs['app.md'].includes('<!-- appbase-doc-template -->'),
+          passes_prod_floor: !source.docs['app.md'].includes('<!-- appbase-doc-template -->'),
+        },
+        warnings: state.buildDocWarnings || [],
+      } : undefined);
+      return send(200, { candidate_id: candId, build_id: buildId, source_id: sourceId, toolchain: source.toolchain, warnings: state.buildWarnings || [], ...(docCheck ? { doc_check: docCheck } : {}) });
+    }
+    if (path === '/apps/demo_app/source' && req.method === 'GET') {
+      if (state.sourceOverride) return send(200, state.sourceOverride);
+      const env = url.searchParams.get('env') || 'prod';
+      const version = Number(url.searchParams.get('version') || 1);
+      const rec = state.publishedSource;
+      if (!rec) return send(404, { error: { code: 'source_not_available', message: 'このバージョンにはオンラインソースが保存されていません' } });
+      return send(200, {
+        app: 'demo_app', env, version, generation: 'gen-1', build_id: rec.buildId, source_id: rec.sourceId, toolchain: rec.toolchain,
+        url: `http://127.0.0.1:${srv.address().port}/s3-get/${rec.sourceId}`, expires_at: '2099-01-01T00:00:00.000Z',
+      });
+    }
     if (path === '/apps/demo_app/stage') {
+      if (body.candidate_id) {
+        const cand = state.builds[body.candidate_id];
+        state.staged.push({ candidate: cand, notes: body.notes });
+        if (state.stageStatus !== 200) return send(state.stageStatus, state.stageBody);
+        state.publishedSource = cand;
+        return send(200, { published: true, app: 'demo_app', env: 'staging', version: state.staged.length, operation: 'op', warnings: state.stageWarnings || [], doc_warnings: state.stageDocWarnings || [], advisories: state.stageAdvisories, urls: { staging: 'https://staging.demo-app.example/', prod: 'https://demo-app.example/', console: 'https://www.example/login' } });
+      }
       const [key, upload] = Object.entries(state.uploads).find(([, u]) => u.id === body.upload_id);
       const source = JSON.parse(state.objects[key]);
       state.staged.push({ upload, source, notes: body.notes });
-      if (state.stageStatus !== 200) return send(state.stageStatus, undefined);
-      return send(200, { published: true, app: 'demo_app', env: 'staging', version: state.staged.length, operation: 'op', warnings: [], urls: { staging: 'https://staging.demo-app.example/', prod: 'https://demo-app.example/', console: 'https://www.example/login' } });
+      if (state.stageStatus !== 200) return send(state.stageStatus, state.stageBody);
+      return send(200, { published: true, app: 'demo_app', env: 'staging', version: state.staged.length, operation: 'op', warnings: [], advisories: state.stageAdvisories, urls: { staging: 'https://staging.demo-app.example/', prod: 'https://demo-app.example/', console: 'https://www.example/login' } });
     }
-    if (path === '/apps/demo_app') return send(200, { app: 'demo_app', environments: { staging: { state: 'maintenance', version: 1 } }, unfinished_operations: state.unfinished ? [{ operation: 'op-1', env: 'staging', action: 'stage', version: 2 }] : [], history: [], urls: {} });
+    // Outside connections the tenant's policy does not allow: one request per connection.
+    if (path === '/apps/demo_app/external-access-requests' && req.method === 'POST') {
+      state.requested = body;
+      return send(200, { requests: [{ id: 'req-1', connection: 'weather', state: 'pending' }], allowed: ['chat'] });
+    }
+    // Outside reads: the owner's request of what an environment exposes, and the app's requests.
+    if (path === '/apps/demo_app/api-exposures' && req.method === 'POST') {
+      state.exposed = body;
+      if (body.env === 'prod') return send(409, { error: { code: 'not_published', message: 'アプリ demo_app の本番では、いま動いている版がありません。先に公開してください' } });
+      if (body.lists?.[0]?.fields?.includes('nope')) return send(422, { error: { code: 'invalid', message: '経費申請に nope という項目はありません', details: ['経費申請に nope という項目はありません'] } });
+      return send(200, { id: 'exp-1', state: 'pending', description: { env: 'staging', env_label: 'ステージング', heading: 'デモ（ステージング）のデータを、メンバーのトークンで外から読めるようにします', description: body.description, entries: [{ key: 'list:expense', kind: 'list', entity: 'expense', text: '一覧『経費申請』: 件名、作成日時', digest: 'd1' }] } });
+    }
+    if (path === '/apps/demo_app/api-exposures' && req.method === 'GET') {
+      return send(200, { exposures: state.exposures || [] });
+    }
+    if (path === '/apps/demo_app') {
+      if (state.statusResponses?.length) return send(200, state.statusResponses.shift());
+      if (state.statusOverride) return send(200, state.statusOverride);
+      return send(200, { app: 'demo_app', environments: { staging: { state: 'maintenance', version: 1 } }, unfinished_operations: state.unfinished ? [{ operation: 'op-1', env: 'staging', action: 'stage', version: 2 }] : [], history: [], urls: {} });
+    }
     if (path === '/operations/op-1/resume') return send(state.resumeStatus, state.resumeStatus === 200 ? { published: true, app: 'demo_app', env: 'staging', version: 2, warnings: [] } : undefined);
     if (path === '/apps/demo_app/promote') {
-      if (state.promoteStatus !== 200) return send(state.promoteStatus, undefined);
+      state.lastPromoteBody = body;
+      if (state.promoteStatus !== 200) return send(state.promoteStatus, state.promoteBody);
       if (body.confirm_production !== true) return send(428, { error: { code: 'confirmation_required', message: '確認が必要です' } });
       state.promoted++;
       return send(200, { published: true, app: 'demo_app', env: 'prod', version: 1, warnings: [], urls: {} });
@@ -106,11 +184,31 @@ test('login, create, check, stage, production confirmation and an unknown result
     assert.match(who.stdout, /Ann（ann）/);
     assert.ok(!(started.stdout + waited.stdout + who.stdout).includes(TOKEN), 'the token is never printed');
     assert.match((await cli('apps')).stdout, /demo_app: 未使用/);
+    state.appPages = {
+      '': { apps: [{ app: 'app_first', owner: 'you' }], next_cursor: 'page2', catalog_id: 'a'.repeat(64) },
+      page2: { apps: [{ app: 'app_last', owner: null }], next_cursor: null, catalog_id: 'a'.repeat(64) },
+    };
+    const firstPage = (await cli('apps')).stdout;
+    assert.match(firstPage, /app_first/);
+    assert.doesNotMatch(firstPage, /app_last/);
+    assert.match(firstPage, /--after page2/);
+    assert.match((await cli('apps', '--after', 'page2')).stdout, /app_last/);
+    assert.match((await cli('apps', '--all')).stdout, /app_first[\s\S]*app_last/);
+    state.appPages.page2.catalog_id = 'b'.repeat(64);
+    await fails(['apps', '--all'], /登録の版が変わりました/);
+    state.appPages.page2.catalog_id = 'a'.repeat(64);
+    state.appPages.page2.apps[0].app = 'app_first';
+    await fails(['apps', '--all'], /順序・検索範囲・重複/);
+    state.appPages = null;
+    await fails(['apps', '--prefix', 'a%'], /--prefix/);
 
     // A new app from the template, with the SDK inside the app and no local engine.
     await fails(['new', join(home, 'bad'), '--id', 'Bad-Id', '--name', 'x'], /アプリ ID は/);
     await cli('new', join(home, 'demo'), '--id', 'demo_app', '--name', 'デモ', '--no-install');
     const app = join(home, 'demo');
+    assert.deepEqual(JSON.parse(readFileSync(join(app, 'appbase.json'), 'utf8')), { toolchain: 'v1' });
+    // Remove appbase.json in this legacy-path test block to verify pre-migration workspaces keep working.
+    rmSync(join(app, 'appbase.json'));
     assert.match(readFileSync(join(app, 'spec/app.yaml'), 'utf8'), /^id: demo_app\nname: "デモ"\n/);
     const pkg = JSON.parse(readFileSync(join(app, 'ui/package.json'), 'utf8'));
     assert.equal(pkg.dependencies['@appbase/sdk'], 'file:vendor/appbase-sdk');
@@ -120,21 +218,66 @@ test('login, create, check, stage, production confirmation and an unknown result
     assert.ok(!/__[A-Z_]+__/.test(agents + readFileSync(join(app, 'ui/public/index.html'), 'utf8')), 'every placeholder is filled');
     assert.match(agents, /appbase\.mjs check \./);
     assert.match(agents, /## AppSpec reference\n\n# /);
+    for (const name of ['documents', 'dates', 'set-rules', 'sdk']) assert.ok(existsSync(join(app, `reference/${name}.md`)), `reference/${name}.md is beside AGENTS.md`);
     await fails(['new', app, '--id', 'demo_app', '--name', 'x', '--no-install'], /すでにあります/);
 
-    assert.match((await cli('check', app, '--spec-only')).stdout, /spec の検査に合格しました（demo_app）/);
+    // Every app has an icon (#221): checking and publishing stop without one and point to the guide.
+    await fails(['check', app, '--spec-only'], /アイコンがありません[\s\S]*references\/icon\.md/);
+    writeFileSync(join(app, 'spec/app.yaml'), readFileSync(join(app, 'spec/app.yaml'), 'utf8') + 'icon: ../icon.svg\n');
+    await fails(['check', app, '--spec-only'], /ui\/public に置いた \.svg か \.png/);
+    writeFileSync(join(app, 'spec/app.yaml'), readFileSync(join(app, 'spec/app.yaml'), 'utf8').replace('icon: ../icon.svg', "icon: 'icon.svg' # 一覧とファビコン"));
+    await fails(['check', app, '--spec-only'], /ui\/public\/icon\.svg がありません/);
+    writeFileSync(join(app, 'ui/public/icon.svg'), '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14"/></svg>');
+    const checked = (await cli('check', app, '--spec-only')).stdout;
+    assert.match(checked, /アイコン: icon\.svg/);
+    assert.match(checked, /spec の検査に合格しました（demo_app）/);
+    assert.match(checked, /権限の確認: 部長は、ほかの人の経費申請もすべて見られます/);
+    assert.match(checked, /権限の誤り: 「承認する」は部長に/);
+    assert.doesNotMatch(checked, /権限の一覧/);
+    assert.match((await cli('check', app, '--spec-only', '--rights')).stdout, /権限の一覧:\n部長（manager）\n  経費申請: 見られる: すべて/);
 
     // Stage: the declared size and digest match what reaches storage, and the build is the app's.
     mkdirSync(join(app, 'ui/dist'), { recursive: true });
     writeFileSync(join(app, 'ui/dist/index.html'), '<!doctype html><title>デモ</title>');
     writeFileSync(join(app, 'ui/dist/app.js'), 'console.log(1)');
+    await fails(['stage', app, '--no-build'], /ui\/dist\/icon\.svg がありません/);
+    writeFileSync(join(app, 'ui/dist/icon.svg'), readFileSync(join(app, 'ui/public/icon.svg')));
+    // Templates go with the spec: YAML and the design as text, images in base64, nothing else.
+    mkdirSync(join(app, 'spec/templates/assets'), { recursive: true });
+    writeFileSync(join(app, 'spec/templates/sheet.yaml'), 'id: sheet\n');
+    writeFileSync(join(app, 'spec/templates/sheet.typ'), '= 見積書\n');
+    writeFileSync(join(app, 'spec/templates/notes.txt'), 'not sent');
+    writeFileSync(join(app, 'spec/templates/assets/logo.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    writeFileSync(join(app, 'spec/templates/assets/form.pdf'), '%PDF-1.7\n');
+    // The packages for use come from ui/package-lock.json, read as the engine reads it.
+    await fails(['stage', app, '--no-build'], /ui\/package-lock\.json がありません/);
+    const fixture = (name) => readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8');
+    writeFileSync(join(app, 'ui/package-lock.json'), fixture('package-lock.json'));
     const staged = await cli('stage', app, '--no-build', '--notes', '最初の版');
     assert.match(staged.stdout, /公開しました: demo_app ステージング 版 1/);
+    assert.match(staged.stdout, /appbase\.mjs migrate/);
     const sent = state.staged[0];
     assert.equal(sent.notes, '最初の版');
     assert.equal(Buffer.from(sent.source.files['index.html'], 'base64').toString(), '<!doctype html><title>デモ</title>');
     assert.ok(sent.source.spec['app.yaml'].startsWith('id: demo_app'));
-    assert.deepEqual(Object.keys(sent.source).sort(), ['files', 'spec']);
+    assert.equal(sent.source.spec['templates/sheet.yaml'], 'id: sheet\n');
+    assert.equal(sent.source.spec['templates/sheet.typ'], '= 見積書\n');
+    assert.equal(sent.source.spec['templates/assets/logo.png'], Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString('base64'));
+    assert.equal(sent.source.spec['templates/assets/form.pdf'], Buffer.from('%PDF-1.7\n').toString('base64'));
+    assert.ok(!('templates/notes.txt' in sent.source.spec));
+    assert.deepEqual(Object.keys(sent.source).sort(), ['files', 'packages', 'spec']);
+    assert.deepEqual(sent.source.packages, JSON.parse(fixture('package-lock.expected.json')), 'the same list as the engine');
+    // With the build's metafile: only what the screens took in (lodash, installed but unused,
+    // is out; typescript, taken in, is in), as the engine reads it.
+    writeFileSync(join(app, 'ui/.build-meta.json'), fixture('build-meta.json'));
+    const seenBeforeMeta = state.seen.length;
+    await cli('stage', app, '--no-build');
+    const taken = JSON.parse(fixture('build-meta.expected.json')).filter((p) => p.name !== 'dayjs');
+    assert.deepEqual(state.staged.at(-1).source.packages, taken);
+    rmSync(join(app, 'ui/.build-meta.json'));
+    // The rest of the test counts its own requests from here as before.
+    state.staged.pop();
+    state.seen.splice(seenBeforeMeta);
 
     // Production needs the explicit flag, refused before any request.
     const before = state.seen.length;
@@ -186,6 +329,8 @@ test('login, create, check, stage, production confirmation and an unknown result
     await fails(['new', join(home, 'bad2'), '--id', 'bad_two', '--name', 'a\nb', '--no-install'], /改行や制御文字/);
 
     // Mostly Japanese spec under 60 Ki characters but over 64 KiB is not sent to /check.
+    writeFileSync(join(home, 'named/spec/app.yaml'), readFileSync(join(home, 'named/spec/app.yaml'), 'utf8') + 'icon: icon.svg\n');
+    writeFileSync(join(home, 'named/ui/public/icon.svg'), '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"/>');
     const big = join(home, 'named/spec/entities/big.yaml');
     writeFileSync(big, `# ${'あ'.repeat(30000)}\n`);
     const checks = state.seen.filter((s) => s === 'POST /_deploy/v1/check').length;
@@ -205,6 +350,7 @@ test('login, create, check, stage, production confirmation and an unknown result
     rmSync(dist);
     mkdirSync(dist);
     writeFileSync(join(dist, 'index.html'), 'ok');
+    writeFileSync(join(dist, 'icon.svg'), readFileSync(join(app, 'ui/public/icon.svg')));
     symlinkSync(join(outside, 'index.html'), join(dist, 'leak.html'));
     await fails(['stage', app, '--no-build'], /リンクや特殊なファイル/);
     rmSync(join(dist, 'leak.html'));
@@ -213,9 +359,617 @@ test('login, create, check, stage, production confirmation and an unknown result
     rmSync(join(app, 'spec/entities/linked.yaml'));
     assert.equal(state.staged.length, uploaded, 'nothing was uploaded');
 
+    // Outside access: a refused stage names the connections and points at request; request sends
+    // the spec as check reads it and prints each connection's state.
+    state.stageStatus = 409;
+    state.stageBody = { error: { code: 'external_access_required', message: '外部アクセスの申請が必要です（weather）。appbase.mjs request で申請してください', details: [{ connection: 'weather', reason: 'needs_request' }] } };
+    await assert.rejects(cli('stage', app, '--no-build'), (e) => {
+      assert.match(e.stderr, /外部アクセスの申請が必要です/);
+      assert.match(e.stderr, /weather: 申請が必要です/);
+      assert.match(e.stderr, /appbase\.mjs request <アプリのフォルダ> で申請し/);
+      return true;
+    });
+    // Where the policy cannot be checked yet: no request helps, and it says so.
+    state.stageBody = { error: { code: 'external_access_required', message: 'この環境ではまだ外部アクセスの方針を確かめられません（weather）', details: [{ connection: 'weather', reason: 'unavailable' }] } };
+    await assert.rejects(cli('stage', app, '--no-build'), (e) => {
+      assert.match(e.stderr, /weather: この環境ではまだ外部アクセスの方針を確かめられません/);
+      assert.match(e.stderr, /申請しても通りません/);
+      assert.doesNotMatch(e.stderr, /で申請し、/);
+      return true;
+    });
+    state.stageStatus = 200;
+    delete state.stageBody;
+
+    // Known vulnerable packages: the refusal names each one; other findings are told.
+    state.stageStatus = 409;
+    state.stageBody = { error: { code: 'vulnerable_packages', message: '既知の脆弱性がある依存パッケージを含むため、公開しませんでした。\n- lodash@4.17.20: GHSA-35jh-r3h4-6jhm（High、4.17.21 以上へ更新）', details: [{ id: 'GHSA-35jh-r3h4-6jhm', package: 'lodash', version: '4.17.20', fixed: '4.17.21' }] } };
+    await fails(['stage', app, '--no-build'], /lodash@4\.17\.20: GHSA-35jh-r3h4-6jhm/);
+    state.stageStatus = 200;
+    delete state.stageBody;
+    // The database out of reach: a decided refusal, not an unknown result to look into.
+    state.stageStatus = 503;
+    state.stageBody = { error: { code: 'advisories_unavailable', message: '依存パッケージの脆弱性を照合できなかったため、公開しませんでした。時間をおいてやり直してください' } };
+    const seenBefore = state.seen.length;
+    await assert.rejects(cli('stage', app, '--no-build'), (e) => {
+      assert.match(e.stderr, /照合できなかったため、公開しませんでした/);
+      assert.doesNotMatch(e.stderr, /resume|cancel|結果がわかりません/);
+      return true;
+    });
+    assert.ok(!state.seen.slice(seenBefore).includes('GET /_deploy/v1/apps/demo_app'), 'no state lookup after a decided refusal');
+    state.stageStatus = 200;
+    delete state.stageBody;
+    state.stageAdvisories = ['scheduler@0.25.0: GHSA-test（Moderate、修正版なし）'];
+    assert.match((await cli('stage', app, '--no-build')).stdout, /脆弱性の注意: scheduler@0\.25\.0: GHSA-test/);
+    delete state.stageAdvisories;
+    const requested = await cli('request', app);
+    assert.match(requested.stdout, /chat: 許可されています/);
+    assert.match(requested.stdout, /weather: 申請中（申請 req-1）/);
+    assert.match(requested.stdout, /組織ページの「外部アクセス」で承認/);
+    assert.deepEqual(Object.keys(state.requested), ['spec']);
+    assert.ok(state.requested.spec['app.yaml'].includes('demo_app'));
+
+    // Scheduled jobs: each job's code is bundled with the app's esbuild and sent as `jobs`.
+    const yaml = readFileSync(join(app, 'spec/app.yaml'), 'utf8');
+    writeFileSync(join(app, 'spec/app.yaml'), `${yaml.trimEnd()}\njobs:\n  - { id: open_month, name: "月を開く", code: server/jobs/open_month.ts, every: { month_day: 1, time: "00:10" } }  # 月初\n  - id: remind\n    name: 催促\n    code: 'server/jobs/remind.ts'\n    every: { day: weekdays, time: "09:00" }\nother: 1\n`);
+    await fails(['stage', app, '--no-build'], /esbuild がありません/);
+    const bin = join(app, 'ui/node_modules/.bin');
+    mkdirSync(bin, { recursive: true });
+    // A stand-in for esbuild: records its arguments and NODE_PATH, writes a module named after the
+    // input and a metafile listing the input and $JOB_INPUTS (more `"path":{}` entries).
+    writeFileSync(join(bin, 'esbuild'), `#!/bin/sh\nfor a; do case $a in --outfile=*) out="\${a#--outfile=}";; --metafile=*) meta="\${a#--metafile=}";; -*) ;; *) in="$a";; esac; done\nprintf '{"inputs":{"%s":{}%s},"outputs":{}}' "$in" "$JOB_INPUTS" > "$meta"\nif [ -n "$JOB_SIZE" ]; then head -c "$JOB_SIZE" /dev/zero | tr '\\0' x > "$out"; exit 0; fi\nprintf 'export default "%s"; // %s %s' "$(basename "$in")" "$*" "$NODE_PATH" > "$out"\n`, { mode: 0o755 });
+    mkdirSync(join(app, 'server/jobs'), { recursive: true });
+    writeFileSync(join(app, 'server/jobs/open_month.ts'), 'export default 1');
+    await fails(['stage', app, '--no-build'], /ジョブ remind の code server\/jobs\/remind\.ts がありません/);
+    symlinkSync(join(outside, 'index.html'), join(app, 'server/jobs/remind.ts'));
+    await fails(['stage', app, '--no-build'], /アプリの中のファイルにしてください/);
+    rmSync(join(app, 'server/jobs/remind.ts'));
+    writeFileSync(join(app, 'server/jobs/remind.ts'), 'export default 2');
+    const jobsBefore = state.staged.length;
+    assert.match((await cli('stage', app, '--no-build')).stdout, /公開しました: demo_app/);
+    const withJobs = state.staged.at(-1).source;
+    assert.deepEqual(Object.keys(withJobs).sort(), ['files', 'jobs', 'packages', 'spec']);
+    assert.deepEqual(Object.keys(withJobs.jobs), ['open_month', 'remind']);
+    assert.match(withJobs.jobs.open_month, /^export default "open_month\.ts";/);
+    assert.match(withJobs.jobs.remind, /^export default "remind\.ts";/);
+    for (const flag of ['--bundle', '--platform=node', '--format=esm', '--target=node22']) assert.ok(withJobs.jobs.remind.includes(flag), flag);
+    assert.match(withJobs.jobs.remind, /--metafile=/);
+    assert.ok(withJobs.jobs.remind.endsWith(join(realpathSync(app), 'ui/node_modules')), 'NODE_PATH is the UI packages');
+    const stageWith = (extra) => run(process.execPath, [script, 'stage', app, '--no-build'], { env: { ...env, ...extra }, cwd: home });
+    await assert.rejects(stageWith({ JOB_SIZE: String(1024 * 1024 + 1) }), (e) => {
+      assert.match(e.stderr, /上限の 1 MiB を超えています/);
+      return true;
+    });
+
+    // What esbuild read must be in the app, or in the AppBase SDK it is linked to outside it (a
+    // package named @appbase/sdk); anything else refuses the bundle and nothing is sent.
+    mkdirSync(join(outside, 'sdk/src'), { recursive: true });
+    writeFileSync(join(outside, 'sdk/src/job.ts'), 'export const x = 1');
+    writeFileSync(join(outside, 'sdk/package.json'), '{"name":"@appbase/sdk"}');
+    // Another package linked from outside the app is not the SDK: not allowed.
+    mkdirSync(join(outside, 'elsewhere'), { recursive: true });
+    writeFileSync(join(outside, 'elsewhere/package.json'), '{"name":"elsewhere"}');
+    writeFileSync(join(outside, 'elsewhere/index.js'), 'export const s = 1');
+    mkdirSync(join(app, 'ui/node_modules/@appbase'), { recursive: true });
+    symlinkSync(join(outside, 'sdk'), join(app, 'ui/node_modules/@appbase/sdk'));
+    // A package linked to the directory above the app would allow everything: it allows nothing.
+    writeFileSync(join(app, '../beside.txt'), 'secret');
+    symlinkSync(join(app, '..'), join(app, 'ui/node_modules/everything'));
+    symlinkSync(join(outside, 'index.html'), join(app, 'server/linked.ts'));
+    symlinkSync(join(outside, 'elsewhere'), join(app, 'ui/node_modules/elsewhere'));
+    writeFileSync(join(app, 'server/lib.ts'), 'export const h = 2');
+    const sdkReal = join(realpathSync(outside), 'sdk/src/job.ts');
+    const inputs = (...paths) => ({ JOB_INPUTS: paths.map((p) => `,${JSON.stringify(p)}:{}`).join('') });
+    const rel = (p) => relative(realpathSync(app), p);
+    await stageWith(inputs('server/lib.ts', rel(sdkReal), 'ui/node_modules/@appbase/sdk/src/job.ts', '<data:text/javascript,export default 3>'));
+    for (const leak of [rel(join(realpathSync(outside), 'index.html')), '../../../../../../../etc/hosts', '/etc/hosts', 'server/linked.ts', 'ui/node_modules/everything/beside.txt', 'ui/node_modules/elsewhere/index.js', '<stdin>', 'server/missing.ts']) {
+      await assert.rejects(stageWith(inputs('server/lib.ts', leak)), (e) => {
+        assert.ok(e.stderr.includes(`ジョブ open_month が読み込む ${leak} はアプリの外のファイルです`), `${leak}: ${e.stderr}`);
+        return true;
+      });
+    }
+    assert.equal(state.staged.length, jobsBefore + 2, 'refused jobs are never uploaded');
+
+    // spec/app.yaml's jobs are read item by item: any indentation, flow or block, keys in any
+    // order, comments; an item without both id and code is refused before anything is sent.
+    const stagedJobs = async (jobsYaml) => {
+      writeFileSync(join(app, 'spec/app.yaml'), `${yaml.trimEnd()}\n${jobsYaml}`);
+      await cli('stage', app, '--no-build');
+      return Object.fromEntries(Object.entries(state.staged.at(-1).source.jobs || {}).map(([id, text]) => [id, text.match(/^export default "([^"]+)"/)[1]]));
+    };
+    const both = { open_month: 'open_month.ts', remind: 'remind.ts' };
+    assert.deepEqual(await stagedJobs('jobs:\n- id: open_month\n  name: 月を開く\n  code: server/jobs/open_month.ts\n  every: { month_day: 1, time: "00:10" }\n- code: server/jobs/remind.ts  # 催促\n  id: remind\n  name: 催促, 毎朝\n  every:\n    day: weekdays\n    time: "09:00"\nother: 1\n'), both);
+    assert.deepEqual(await stagedJobs('jobs:   # ジョブ\n    # 月初\n    -   id: "open_month"\n        code: \'server/jobs/open_month.ts\'\n    -\n      name: "# ではない"\n      every: { day: weekdays, time: 09:00 }\n      id: remind\n      code: server/jobs/remind.ts\n'), both);
+    assert.deepEqual(await stagedJobs('jobs:\n- { code: server/jobs/remind.ts, name: "a, b", id: remind, every: { day: weekdays, time: "09:00" } }  # c\n- {\n    id: open_month, code: server/jobs/open_month.ts,\n    every: { month_day: 1, time: "00:10" } }\n'), { remind: 'remind.ts', open_month: 'open_month.ts' });
+    assert.deepEqual(await stagedJobs('jobs: [ { id: remind, code: server/jobs/remind.ts, every: { minute: 5 } } ]\n'), { remind: 'remind.ts' });
+    assert.deepEqual(await stagedJobs('"jobs":\n- id: remind\n  code: server/jobs/remind.ts\n'), { remind: 'remind.ts' });
+    const unreadBefore = state.staged.length;
+    for (const [bad, why] of [
+      ['jobs:\n- id: open_month\n  name: 月を開く\n- code: server/jobs/remind.ts\n  id: remind\n', /1 番目のジョブ（open_month）に id と code を書いてください/],
+      ['jobs:\n  - { id: remind }\n', /1 番目のジョブ（remind）に id と code/],
+      ['jobs:\n- id: remind\n  code: server/jobs/remind.ts\n- name: x\n', /2 番目のジョブに id と code/],
+      ['jobs:\n  - { id: remind, code: "server/jobs/remind.ts }\n', /閉じていない引用符/],
+    ]) {
+      writeFileSync(join(app, 'spec/app.yaml'), `${yaml.trimEnd()}\n${bad}`);
+      await fails(['stage', app, '--no-build'], why);
+    }
+    assert.equal(state.staged.length, unreadBefore, 'unreadable jobs are never uploaded');
+    writeFileSync(join(app, 'spec/app.yaml'), yaml);
+    // Outside reads: a request from a JSON file (the env from the file or --env), refusals with
+    // their reasons, and the app's requests with the entries a changed definition closed.
+    const reqFile = join(home, 'exposure.json');
+    writeFileSync(reqFile, JSON.stringify({ description: '経費の一覧', lists: [{ entity: 'expense', fields: ['title', 'created_at'] }] }));
+    assert.match((await cli('expose', 'demo_app', '--status')).stdout, /demo_app: 申請はありません/);
+    const sentBefore = state.seen.length;
+    await fails(['expose', 'demo_app', '--file', reqFile], /env（または --env）は staging か prod/);
+    await fails(['expose', 'demo_app'], /--file <申請の JSON> か --status/);
+    writeFileSync(join(home, 'bad.json'), JSON.stringify({ env: 'staging', api: {} }));
+    await fails(['expose', 'demo_app', '--file', join(home, 'bad.json')], /書けるのは env・description・summaries・lists だけです: api/);
+    writeFileSync(join(home, 'other.json'), JSON.stringify({ env: 'prod', lists: [] }));
+    await fails(['expose', 'demo_app', '--env', 'staging', '--file', join(home, 'other.json')], /--env staging と申請の env prod が違います/);
+    assert.equal(state.seen.length, sentBefore, 'nothing is sent for a malformed request');
+    const exposed = (await cli('expose', 'demo_app', '--env', 'staging', '--file', reqFile)).stdout;
+    assert.match(exposed, /申請しました（申請 exp-1）/);
+    assert.match(exposed, /組織ページ「外からの読み取り」/);
+    assert.match(exposed, /一覧『経費申請』: 件名、作成日時/);
+    assert.deepEqual(state.exposed, { description: '経費の一覧', lists: [{ entity: 'expense', fields: ['title', 'created_at'] }], env: 'staging' });
+    await fails(['expose', 'demo_app', '--env', 'prod', '--file', reqFile], /いま動いている版がありません/);
+    writeFileSync(reqFile, JSON.stringify({ env: 'staging', lists: [{ entity: 'expense', fields: ['nope'] }] }));
+    await fails(['expose', 'demo_app', '--file', reqFile], /nope という項目はありません/);
+    state.exposures = [{ id: 'exp-1', app: 'demo_app', env: 'staging', state: 'approved', requested_at: '2026-11-25T00:00:00Z', description: { heading: 'デモ（ステージング）の…', entries: [{ key: 'list:expense', text: '一覧『経費申請』: 件名、作成日時', open: false }] }, closed: ['list:expense'] }];
+    const listed = (await cli('expose', 'demo_app', '--status')).stdout;
+    assert.match(listed, /ステージング: 許可済み（申請 exp-1/);
+    assert.match(listed, /一覧『経費申請』: 件名、作成日時（閉じています）/);
+    assert.match(listed, /閉じています（定義が変わったため。申請し直して許可を受けてください）: list:expense/);
+
     await cli('logout');
     await fails(['whoami'], /ログインしていません/);
   } finally {
     srv.close();
+  }
+});
+
+test('the update check tells of a newer plugin once a day and never fails a command', async () => {
+  const installed = JSON.parse(readFileSync(join(plugin, 'plugin.json'), 'utf8')).version;
+  const [major] = installed.split('.');
+  let published = `${Number(major) + 1}.0.0`;
+  let hits = 0;
+  const srv = createServer((req, res) => { hits++; res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ name: 'appbase', version: published })); });
+  await new Promise((done) => srv.listen(0, '127.0.0.1', done));
+  const home = mkdtempSync(join(tmpdir(), 'appbase-update-'));
+  const config = join(home, 'config');
+  const url = `http://127.0.0.1:${srv.address().port}/plugin.json`;
+  const env = (extra) => ({ ...process.env, APPBASE_NO_UPDATE_CHECK: '', APPBASE_CONFIG_DIR: config, APPBASE_UPDATE_URL: url, ...extra });
+  const cli = (extra, ...args) => run(process.execPath, [script, ...args], { env: env(extra), cwd: home });
+  try {
+    const first = await cli({}, 'help');
+    assert.match(first.stderr, new RegExp(`新しいバージョン ${published} があります（今は ${installed}）`));
+    assert.match(first.stderr, /claude plugin update appbase@appbase/);
+    assert.match(first.stderr, /codex plugin add appbase@appbase/);
+    assert.doesNotMatch(first.stdout, /新しいバージョン/, 'the notice stays off stdout');
+    assert.equal(hits, 1);
+    assert.equal(statSync(join(config, 'update-check.json')).mode & 0o777, 0o600);
+
+    // Within a day: no request, the cached notice still shows.
+    const second = await cli({}, 'help');
+    assert.equal(hits, 1);
+    assert.match(second.stderr, /新しいバージョン/);
+
+    // A day later, the published version equals the installed one: no notice.
+    published = installed;
+    const cache = join(config, 'update-check.json');
+    const stale = JSON.parse(readFileSync(cache, 'utf8'));
+    writeFileSync(cache, JSON.stringify({ ...stale, checked_at: new Date(Date.now() - 25 * 3600 * 1000).toISOString() }));
+    const third = await cli({}, 'help');
+    assert.equal(hits, 2);
+    assert.doesNotMatch(third.stderr, /新しいバージョン/);
+
+    // Unreachable source, nothing cached: the command still succeeds, silently.
+    rmSync(config, { recursive: true, force: true });
+    const offline = await cli({ APPBASE_UPDATE_URL: 'http://127.0.0.1:9/plugin.json' }, 'help');
+    assert.equal(offline.stderr, '');
+    assert.match(offline.stdout, /appbase\.mjs login/);
+
+    // Turned off: no request at all.
+    rmSync(config, { recursive: true, force: true });
+    published = '999.0.0';
+    const off = await cli({ APPBASE_NO_UPDATE_CHECK: '1' }, 'help');
+    assert.equal(hits, 2);
+    assert.equal(off.stderr, '');
+  } finally {
+    srv.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('cloud source builds: stage with appbase.json, migrate, and pull', async () => {
+  const { srv, state, site } = await server();
+  const home = mkdtempSync(join(tmpdir(), 'appbase-sources-'));
+  const env = { ...process.env, APPBASE_CONFIG_DIR: join(home, 'config'), APPBASE_ALLOW_HTTP: '1' };
+  const cli = (...args) => run(process.execPath, [script, ...args], { env, cwd: home });
+  const fails = async (args, pattern) => {
+    await assert.rejects(cli(...args), (e) => { assert.match(e.stderr, pattern); return true; });
+  };
+  try {
+    state.approved = true;
+    await cli('login-start', site);
+    await cli('login-wait');
+
+    // New app ships appbase.json and stages through /uploads -> /builds -> /stage {candidate_id} without ui/dist.
+    const app = join(home, 'demo');
+    await cli('new', app, '--id', 'demo_app', '--name', 'ソースデモ', '--no-install');
+    writeFileSync(join(app, 'spec/app.yaml'), readFileSync(join(app, 'spec/app.yaml'), 'utf8') + 'icon: icon.svg\n');
+    writeFileSync(join(app, 'ui/public/icon.svg'), '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"/>');
+    mkdirSync(join(app, 'server/jobs'), { recursive: true });
+    writeFileSync(join(app, 'server/jobs/sync.ts'), 'export default async function() { return {}; }\n');
+
+    const staged = await cli('stage', app, '--no-typecheck', '--notes', 'クラウドビルド');
+    assert.match(staged.stdout, /公開しました: demo_app ステージング 版 1/);
+    assert.doesNotMatch(staged.stdout, /旧形式/);
+    const cand = state.staged[0].candidate;
+    assert.equal(cand.source.format, 2);
+    assert.equal(cand.source.toolchain, 'v1');
+    assert.ok('main.tsx' in cand.source.ui_src);
+    assert.ok('index.html' in cand.source.ui_public);
+    assert.equal(cand.source.server['jobs/sync.ts'], 'export default async function() { return {}; }\n');
+    assert.match(cand.source.docs['app.md'], /<!-- appbase-doc-template -->/);
+    assert.match(cand.source.docs['app.md'], /# ソースデモ/);
+
+    // Build diagnostics (422) and build timeout (504) are handled distinctly from stage unknown.
+    state.buildStatus = 422;
+    state.buildBody = { error: { code: 'build_error', message: 'クラウドビルドでエラーが発生しました', details: [{ file: 'ui/src/main.tsx', line: 3, column: 2, reason: 'syntax_error' }] } };
+    await fails(['stage', app, '--no-typecheck'], /ui\/src\/main\.tsx:3:2: syntax_error/);
+    state.buildStatus = 504;
+    state.buildBody = undefined;
+    await assert.rejects(cli('stage', app, '--no-typecheck'), (e) => {
+      assert.match(e.stderr, /公開中の環境は変わっていないため/);
+      assert.doesNotMatch(e.stderr, /resume|cancel/);
+      return true;
+    });
+    // 503 sources_not_available is a decided refusal (does not trigger GET /apps/demo_app).
+    const seenBefore = state.seen.length;
+    state.buildStatus = 503;
+    state.buildBody = { error: { code: 'sources_not_available', message: 'このセルではオンラインソースビルドがまだ有効になっていません' } };
+    await fails(['stage', app, '--no-typecheck'], /まだ有効になっていません/);
+    assert.ok(!state.seen.slice(seenBefore).includes('GET /_deploy/v1/apps/demo_app'));
+    state.buildStatus = 200;
+    delete state.buildBody;
+
+    // pull restores the workspace cleanly with SHA-256 verification and toolchain assets.
+    const pulled = join(home, 'restored');
+    const pullOut = (await cli('pull', 'demo_app', pulled, '--env', 'staging', '--no-install')).stdout;
+    assert.match(pullOut, /取得しました: .*demo_app ステージング バージョン 1、toolchain: v1/);
+    assert.deepEqual(JSON.parse(readFileSync(join(pulled, 'appbase.json'), 'utf8')), { toolchain: 'v1' });
+    assert.equal(readFileSync(join(pulled, 'server/jobs/sync.ts'), 'utf8'), 'export default async function() { return {}; }\n');
+    assert.ok(existsSync(join(pulled, 'ui/package.json')));
+    assert.ok(existsSync(join(pulled, 'ui/build.mjs')));
+    assert.ok(existsSync(join(pulled, 'ui/vendor/appbase-sdk/src/index.ts')));
+    assert.ok(existsSync(join(pulled, 'AGENTS.md')));
+    assert.ok(existsSync(join(pulled, 'reference/sdk.md')));
+    assert.ok(existsSync(join(pulled, '.git')));
+    await fails(['pull', 'demo_app', pulled, '--no-install'], /すでにあります/);
+
+    // pull fails closed on SHA-256 mismatch and unsupported toolchain.
+    state.sourceOverride = {
+      app: 'demo_app', env: 'prod', version: 1, generation: 'g', build_id: 'b'.repeat(64),
+      source_id: '0'.repeat(64), toolchain: 'v1',
+      url: `http://127.0.0.1:${srv.address().port}/s3-get/${cand.sourceId}`, expires_at: '2099',
+    };
+    await fails(['pull', 'demo_app', join(home, 'bad-sha'), '--no-install'], /SHA-256 が一致しません/);
+    assert.ok(!existsSync(join(home, 'bad-sha')));
+    state.sourceOverride.toolchain = 'v99';
+    await fails(['pull', 'demo_app', join(home, 'bad-tc'), '--no-install'], /ツールチェーン v99 に対応していません/);
+    delete state.sourceOverride;
+
+    // migrate validates dependencies and ui/build.mjs before writing appbase.json.
+    const legacy = join(home, 'legacy');
+    await cli('new', legacy, '--id', 'demo_app', '--name', '移行前', '--no-install');
+    rmSync(join(legacy, 'appbase.json'));
+    const pkgPath = join(legacy, 'ui/package.json');
+    const origPkg = readFileSync(pkgPath, 'utf8');
+    const badPkg = JSON.parse(origPkg);
+    badPkg.dependencies.lodash = '^4.17.21';
+    writeFileSync(pkgPath, JSON.stringify(badPkg, null, 2));
+    await fails(['migrate', legacy], /標準テンプレートにない依存パッケージがあります（lodash）/);
+    writeFileSync(pkgPath, origPkg);
+    const buildPath = join(legacy, 'ui/build.mjs');
+    const origBuild = readFileSync(buildPath, 'utf8');
+    // Customized legacy build.mjs (even if it keeps entryPoints/outfile and has no plugins) must NOT be overwritten.
+    const customizedLegacyBuild = `import { build } from "esbuild";
+import { cpSync, mkdirSync, rmSync } from "node:fs";
+
+rmSync("dist", { recursive: true, force: true });
+mkdirSync("dist");
+await build({
+  entryPoints: ["src/main.tsx"],
+  bundle: true,
+  minify: true,
+  format: "esm",
+  target: "es2022",
+  outfile: "dist/app.js",
+  logLevel: "warning",
+});
+cpSync("public", "dist", { recursive: true });
+cpSync("extra", "dist/extra", { recursive: true });
+`;
+    writeFileSync(buildPath, customizedLegacyBuild);
+    await fails(['migrate', legacy], /ui\/build\.mjs が標準テンプレートから変更されています/);
+    assert.equal(readFileSync(buildPath, 'utf8'), customizedLegacyBuild, 'refused migrate must not overwrite ui/build.mjs');
+    // Exact legacy standard build.mjs is upgraded cleanly.
+    const exactLegacyBuild = `import { build } from "esbuild";
+import { cpSync, mkdirSync, rmSync } from "node:fs";
+
+rmSync("dist", { recursive: true, force: true });
+mkdirSync("dist");
+await build({
+  entryPoints: ["src/main.tsx"],
+  bundle: true,
+  minify: true,
+  format: "esm",
+  target: "es2022",
+  outfile: "dist/app.js",
+  logLevel: "warning",
+});
+cpSync("public", "dist", { recursive: true });
+`;
+    writeFileSync(buildPath, exactLegacyBuild);
+    const migrated = (await cli('migrate', legacy)).stdout;
+    assert.match(migrated, /オンラインソースビルド（toolchain: v1）へ移行しました/);
+    assert.deepEqual(JSON.parse(readFileSync(join(legacy, 'appbase.json'), 'utf8')), { toolchain: 'v1' });
+    assert.equal(readFileSync(buildPath, 'utf8').trim(), origBuild.trim(), 'exact legacy build.mjs upgraded to current standard');
+
+    // Source-mode stage must refuse a symlinked ui/ directory before collecting or uploading anything.
+    const linked = join(home, 'linked-ui');
+    await cli('new', linked, '--id', 'demo_app', '--name', 'リンク検証', '--no-install');
+    const outsideUi = join(home, 'outside-ui');
+    renameSync(join(linked, 'ui'), outsideUi);
+    symlinkSync(outsideUi, join(linked, 'ui'));
+    const seenBeforeLink = state.seen.length;
+    await fails(['stage', linked, '--no-typecheck'], /ui は実際のフォルダである必要があります/);
+    assert.equal(state.seen.length, seenBeforeLink, 'symlinked ui/ must fail before any API call');
+  } finally {
+    srv.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('app docs: template, check, stage format 1/2, status, promote gate, pull, migrate', async () => {
+  const { srv, state, site } = await server();
+  const home = mkdtempSync(join(tmpdir(), 'appbase-docs-'));
+  const env = { ...process.env, APPBASE_CONFIG_DIR: join(home, 'config'), APPBASE_ALLOW_HTTP: '1' };
+  const cli = (...args) => run(process.execPath, [script, ...args], { env, cwd: home });
+  const fails = async (args, pattern) => {
+    await assert.rejects(cli(...args), (e) => { assert.match(e.stderr, pattern); return true; });
+  };
+  try {
+    state.approved = true;
+    await cli('login-start', site);
+    await cli('login-wait');
+
+    // 1. new creates docs/app.md with template marker & expanded name (including $&, $1, __SPEC_REFERENCE__).
+    const app = join(home, 'docapp');
+    await cli('new', app, '--id', 'demo_app', '--name', '$& $1 __SPEC_REFERENCE__', '--no-install');
+    const initDoc = readFileSync(join(app, 'docs/app.md'), 'utf8');
+    assert.match(initDoc, /^<!-- appbase-doc-template -->\n# \$& \$1 __SPEC_REFERENCE__\n/);
+    assert.match(readFileSync(join(app, 'AGENTS.md'), 'utf8'), /`docs\/` \(Markdown `\.md` documentation files only/);
+    writeFileSync(join(app, 'spec/app.yaml'), readFileSync(join(app, 'spec/app.yaml'), 'utf8') + 'icon: icon.svg\n');
+    writeFileSync(join(app, 'ui/public/icon.svg'), '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"/>');
+
+    // 2. check extracts static literal property keys, sends docs, prints doc_check floor/warnings,
+    //    and rejects symlinks, dotfiles, uppercase .MD, non-.md, and oversized files in docs/.
+    writeFileSync(join(app, 'ui/src/main.tsx'), [
+      'const a = client.properties.get("tax_rate");',
+      "const b = client.properties.get('approval_limit');",
+      'const k = "dynamic_ignored";',
+      'const c = client.properties.get(k);',
+      'export const out = [a, b, c];',
+    ].join('\n'));
+    state.checkOverride = (b) => ({
+      ok: true,
+      app: 'demo_app',
+      errors: [],
+      warnings: [{ rule: 'INDEX', file: 'spec/entities/expense.yaml', message: 'インデックス推奨' }],
+      doc_check: {
+        doc_count: Object.keys(b.docs || {}).length,
+        floor: {
+          has_app_md: Boolean(b.docs?.['app.md']),
+          has_template_marker: Boolean(b.docs?.['app.md']?.includes('<!-- appbase-doc-template -->')),
+          has_overview_content: !b.docs?.['app.md']?.includes('<!-- appbase-doc-template -->'),
+          passes_prod_floor: !b.docs?.['app.md']?.includes('<!-- appbase-doc-template -->'),
+        },
+        warnings: [{ code: 'DOC_MISSING_PROPERTY', target: 'approval_limit', message: '設定値 `approval_limit` が未記載です' }],
+      },
+      rights: { roles: [], findings: [] },
+      rights_text: '',
+    });
+    const chkTpl = (await cli('check', app, '--spec-only')).stdout;
+    assert.deepEqual(state.lastCheck.property_keys, ['approval_limit', 'tax_rate']);
+    assert.ok('app.md' in state.lastCheck.docs);
+    assert.match(chkTpl, /注意: インデックス推奨 \(spec\/entities\/expense\.yaml\) \[INDEX\]/);
+    assert.match(chkTpl, /ドキュメント（docs\/app\.md）: 本番公開の基準を満たしていません（初期テンプレートマーカー/);
+    assert.match(chkTpl, /ドキュメントの注意: 設定値 `approval_limit` が未記載です \(approval_limit\) \[DOC_MISSING_PROPERTY\]/);
+
+    // Invalid docs/ inputs are refused before calling /check.
+    const seenBeforeBad = state.seen.length;
+    writeFileSync(join(app, 'docs/UPPER.MD'), '# bad');
+    await fails(['check', app, '--spec-only'], /小文字 \.md のみ/);
+    rmSync(join(app, 'docs/UPPER.MD'));
+    writeFileSync(join(app, 'docs/notes.txt'), 'bad');
+    await fails(['check', app, '--spec-only'], /小文字 \.md のみ/);
+    rmSync(join(app, 'docs/notes.txt'));
+    writeFileSync(join(app, 'docs/.hidden.md'), '# hidden');
+    await fails(['check', app, '--spec-only'], /隠しファイルや node_modules/);
+    rmSync(join(app, 'docs/.hidden.md'));
+    writeFileSync(join(app, 'docs/big.md'), 'x'.repeat(32 * 1024 + 1));
+    await fails(['check', app, '--spec-only'], /32 KiB まで/);
+    rmSync(join(app, 'docs/big.md'));
+    const outsideDoc = join(home, 'outside-doc.md');
+    writeFileSync(outsideDoc, '# outside');
+    symlinkSync(outsideDoc, join(app, 'docs/link.md'));
+    await fails(['check', app, '--spec-only'], /リンクや特殊なファイル/);
+    rmSync(join(app, 'docs/link.md'));
+    assert.equal(state.seen.length, seenBeforeBad, 'invalid docs/ must fail locally before API call');
+
+    // Over 60 KiB docs fall back to spec-only /check without failing.
+    for (const i of [1, 2, 3]) writeFileSync(join(app, `docs/part${i}.md`), 'あ'.repeat(8000));
+    const largeChk = (await cli('check', app, '--spec-only')).stdout;
+    assert.match(largeChk, /docs\/ が大きいため、ドキュメントの事前検査は省きます/);
+    assert.equal(state.lastCheck.docs, undefined);
+    for (const i of [1, 2, 3]) rmSync(join(app, `docs/part${i}.md`));
+    delete state.checkOverride;
+
+    // 3. stage sends format=2 with nested docs/, handles doc_check & formatted warnings,
+    //    sends format=1 when docs/ is removed, and treats 503 source_docs_not_available as decided refusal.
+    mkdirSync(join(app, 'docs/rules'), { recursive: true });
+    writeFileSync(join(app, 'docs/app.md'), '# 文書デモ\n\n## 概要と業務の流れ\n- 目的: 経費の申請と承認の流れを管理するための社内アプリです。\n');
+    writeFileSync(join(app, 'docs/rules/billing.md'), '# 請求ルール\n\n締め日メモ。\n');
+    state.stageWarnings = [{ rule: 'DOC_POSSIBLY_STALE', file: 'docs/app.md', message: '仕様が変わっています' }];
+    const stDoc = (await cli('stage', app, '--no-typecheck', '--notes', '文書あり')).stdout;
+    assert.match(stDoc, /ドキュメント（docs\/app\.md）: 本番公開の基準を満たしています/);
+    assert.match(stDoc, /注意: 仕様が変わっています \(docs\/app\.md\) \[DOC_POSSIBLY_STALE\]/);
+    assert.equal(state.staged.at(-1).candidate.source.format, 2);
+    assert.equal(state.staged.at(-1).candidate.source.docs['rules/billing.md'], '# 請求ルール\n\n締め日メモ。\n');
+    delete state.stageWarnings;
+
+    // 503 source_docs_not_available during stage does NOT trigger GET /apps/demo_app.
+    const seenBefore503 = state.seen.length;
+    state.stageStatus = 503;
+    state.stageBody = { error: { code: 'source_docs_not_available', message: 'このセルではアプリ文書の保存準備がまだ完了していません。少し待ってからやり直してください' } };
+    await assert.rejects(cli('stage', app, '--no-typecheck'), (e) => {
+      assert.match(e.stderr, /アプリ文書の保存準備がまだ完了していません/);
+      assert.doesNotMatch(e.stderr, /resume|cancel|状態を確かめます/);
+      return true;
+    });
+    assert.ok(!state.seen.slice(seenBefore503).includes('GET /_deploy/v1/apps/demo_app'));
+    state.stageStatus = 200;
+    delete state.stageBody;
+
+    // format=1 when docs/ is absent.
+    const appNoDoc = join(home, 'nodoc');
+    await cli('new', appNoDoc, '--id', 'demo_app', '--name', '文書なし', '--no-install');
+    rmSync(join(appNoDoc, 'docs'), { recursive: true, force: true });
+    writeFileSync(join(appNoDoc, 'spec/app.yaml'), readFileSync(join(appNoDoc, 'spec/app.yaml'), 'utf8') + 'icon: icon.svg\n');
+    writeFileSync(join(appNoDoc, 'ui/public/icon.svg'), '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"/>');
+    await cli('stage', appNoDoc, '--no-typecheck');
+    assert.equal(state.staged.at(-1).candidate.source.format, 1);
+    assert.equal('docs' in state.staged.at(-1).candidate.source, false);
+
+    // 4. status displays generation & doc_summary, retries once on mismatch, fails if mismatch persists.
+    state.statusResponses = [
+      {
+        app: 'demo_app',
+        environments: { staging: { state: 'active', version: 2, generation: 'gen-new' } },
+        doc_summary: { staging_generation: 'gen-old', source_available: true, passes_prod_floor: false, warnings: [] },
+        unfinished_operations: [],
+        urls: {},
+      },
+      {
+        app: 'demo_app',
+        environments: { staging: { state: 'active', version: 2, generation: 'gen-new' } },
+        doc_summary: {
+          staging_generation: 'gen-new',
+          source_available: true,
+          passes_prod_floor: true,
+          overview_excerpt: '目的: 経費精算を効率化するアプリ',
+          warnings: [{ code: 'DOC_MISSING_JOB', target: 'close_month', message: '定期ジョブ `close_month` の運用メモが未記載です' }],
+        },
+        unfinished_operations: [],
+        urls: { staging: 'https://staging.example/', prod: 'https://prod.example/' },
+      },
+    ];
+    const stOut = (await cli('status', 'demo_app')).stdout;
+    assert.match(stOut, /ステージング: 版 2（公開中、世代 gen-new）/);
+    assert.match(stOut, /ドキュメント確認（ステージング世代 gen-new）: 合格/);
+    assert.match(stOut, /概要抜粋: 目的: 経費精算を効率化するアプリ/);
+    assert.match(stOut, /ドキュメントの注意: 定期ジョブ `close_month` の運用メモが未記載です \(close_month\) \[DOC_MISSING_JOB\]/);
+    assert.match(stOut, /appbase\.mjs promote demo_app --confirm-production --expected-generation gen-new/);
+
+    state.statusResponses = [
+      { app: 'demo_app', environments: { staging: { state: 'active', version: 2, generation: 'gen-a' } }, doc_summary: { staging_generation: 'gen-b', source_available: true, passes_prod_floor: true, warnings: [] }, unfinished_operations: [], urls: {} },
+      { app: 'demo_app', environments: { staging: { state: 'active', version: 2, generation: 'gen-a' } }, doc_summary: { staging_generation: 'gen-b', source_available: true, passes_prod_floor: true, warnings: [] }, unfinished_operations: [], urls: {} },
+    ];
+    await fails(['status', 'demo_app'], /ステージング世代とドキュメント確認対象の世代が一致しません/);
+
+    state.statusOverride = {
+      app: 'demo_app',
+      environments: { staging: { state: 'active', version: 1, generation: 'gen-legacy' } },
+      doc_summary: { staging_generation: 'gen-legacy', source_available: false, passes_prod_floor: null, overview_excerpt: null, warnings: [] },
+      unfinished_operations: [],
+      urls: {},
+    };
+    assert.match((await cli('status', 'demo_app')).stdout, /旧形式ビルド（本番昇格時のドキュメント検査は対象外）/);
+    delete state.statusOverride;
+
+    // 5. promote passes expected_staging_generation and handles doc_required / generation_required / staging_changed.
+    await fails(['promote', 'demo_app', '--confirm-production', '--expected-generation', 'bad/gen'], /--expected-generation は英数字/);
+    state.promoteStatus = 422;
+    state.promoteBody = { error: { code: 'doc_required', message: '本番へ出す前に docs/app.md にアプリの目的と業務の流れを記入してください', details: { missing: ['初期テンプレートマーカー <!-- appbase-doc-template --> を外してください'] } } };
+    await assert.rejects(cli('promote', 'demo_app', '--confirm-production', '--expected-generation', 'gen-new'), (e) => {
+      assert.match(e.stderr, /初期テンプレートマーカー <!-- appbase-doc-template --> を外してください/);
+      assert.match(e.stderr, /docs\/app\.md の下書き・補完を作成してもらい/);
+      return true;
+    });
+    assert.equal(state.lastPromoteBody.expected_staging_generation, 'gen-new');
+
+    state.promoteStatus = 422;
+    state.promoteBody = { error: { code: 'generation_required', message: '本番公開の確認に使ったステージング世代（expected_staging_generation）が不足しています。' } };
+    await fails(['promote', 'demo_app', '--confirm-production'], /--expected-generation <世代>/);
+
+    state.promoteStatus = 409;
+    state.promoteBody = { error: { code: 'staging_changed', message: '確認後にステージングのバージョンが変わりました。' } };
+    await fails(['promote', 'demo_app', '--confirm-production', '--expected-generation', 'gen-old'], /確認後にステージングが更新されています/);
+    state.promoteStatus = 200;
+    delete state.promoteBody;
+    await cli('promote', 'demo_app', '--confirm-production', '--expected-generation', 'gen-new');
+    assert.equal(state.lastPromoteBody.expected_staging_generation, 'gen-new');
+
+    // 6. pull restores docs/ on format=2, succeeds without docs on format=1, and rejects invalid format/docs.
+    state.publishedSource = state.staged.find((s) => s.candidate?.source?.format === 2).candidate;
+    const pulled2 = join(home, 'pulled-f2');
+    await cli('pull', 'demo_app', pulled2, '--env', 'staging', '--no-install');
+    assert.match(readFileSync(join(pulled2, 'docs/app.md'), 'utf8'), /^# 文書デモ/);
+    assert.equal(readFileSync(join(pulled2, 'docs/rules/billing.md'), 'utf8'), '# 請求ルール\n\n締め日メモ。\n');
+
+    state.publishedSource = state.staged.find((s) => s.candidate?.source?.format === 1).candidate;
+    const pulled1 = join(home, 'pulled-f1');
+    await cli('pull', 'demo_app', pulled1, '--env', 'staging', '--no-install');
+    assert.equal(existsSync(join(pulled1, 'docs')), false);
+
+    // Build raw bytes directly for invalid pull archive cases:
+    const badRawPull = async (obj, pattern) => {
+      const raw = Buffer.from(JSON.stringify(obj));
+      const sid = sha(raw);
+      state.sources[sid] = gzipSync(raw);
+      state.sourceOverride = {
+        app: 'demo_app', env: 'prod', version: 1, generation: 'g', build_id: 'b'.repeat(64),
+        source_id: sid, toolchain: 'v1', url: `http://127.0.0.1:${srv.address().port}/s3-get/${sid}`, expires_at: '2099',
+      };
+      await fails(['pull', 'demo_app', join(home, `bad-${Math.random().toString(36).slice(2)}`), '--no-install'], pattern);
+      delete state.sourceOverride;
+    };
+    await badRawPull({ format: 3, toolchain: 'v1', spec: {}, ui_src: {}, ui_public: {} }, /形式またはツールチェーンがこのプラグインと一致しません/);
+    await badRawPull({ format: 1, toolchain: 'v1', spec: {}, ui_src: {}, ui_public: {}, docs: { 'app.md': '# x' } }, /format=1 に docs が含まれています/);
+    await badRawPull({ format: 2, toolchain: 'v1', spec: {}, ui_src: {}, ui_public: {} }, /format=2 に docs がありません/);
+    await badRawPull({ format: 2, toolchain: 'v1', spec: {}, ui_src: {}, ui_public: {}, docs: { 'notes.txt': 'x' } }, /不正なドキュメント/);
+    await badRawPull({ format: 2, toolchain: 'v1', spec: {}, ui_src: {}, ui_public: {}, docs: { '../evil.md': 'x' } }, /不正なパス/);
+
+    // 7. migrate warns when docs/app.md is missing (both fresh and already-migrated),
+    //    stays quiet when docs/app.md exists, and rejects symlinked docs/.
+    const migWithDoc = join(home, 'mig-doc');
+    await cli('new', migWithDoc, '--id', 'demo_app', '--name', '移行Docあり', '--no-install');
+    rmSync(join(migWithDoc, 'appbase.json'));
+    const outWithDoc = (await cli('migrate', migWithDoc)).stdout;
+    assert.doesNotMatch(outWithDoc, /docs\/app\.md がまだありません/);
+
+    const migNoDoc = join(home, 'mig-nodoc');
+    await cli('new', migNoDoc, '--id', 'demo_app', '--name', '移行Docなし', '--no-install');
+    rmSync(join(migNoDoc, 'appbase.json'));
+    rmSync(join(migNoDoc, 'docs'), { recursive: true, force: true });
+    assert.match((await cli('migrate', migNoDoc)).stdout, /docs\/app\.md がまだありません/);
+    assert.match((await cli('migrate', migNoDoc)).stdout, /docs\/app\.md がまだありません/);
+    symlinkSync(outsideDoc, join(migNoDoc, 'docs'));
+    await fails(['migrate', migNoDoc], /docs は実際のフォルダである必要があります/);
+  } finally {
+    srv.close();
+    rmSync(home, { recursive: true, force: true });
   }
 });

@@ -1,0 +1,13 @@
+{
+  "inputs": {
+    "src/main.tsx": {},
+    "src/App.tsx": {},
+    "node_modules/react/index.js": {},
+    "node_modules/react/cjs/react.production.js": {},
+    "node_modules/react-dom/node_modules/scheduler/index.js": {},
+    "node_modules/@babel/runtime/helpers/extends.js": {},
+    "node_modules/typescript/lib/tslib.js": {},
+    "../../sdk/src/index.ts": {}
+  },
+  "outputs": {}
+}

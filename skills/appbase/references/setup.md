@@ -27,11 +27,11 @@ AppBase クラウドへのアプリ ID の登録をお願いします。
 - 何のアプリか: <1 行>
 ```
 
-登録されると `appbase.mjs apps` に出る。最初に公開した人がそのアプリのオーナーになる。
+登録されると `appbase.mjs apps` に出る。アプリオーナーのいないアプリでは、最初に `stage` または `request` でアプリを確保した人がアプリオーナーになる。
 
-## 3. 道具（この PC）
+## 3. ツール（この PC）
 
-| 道具 | 確かめ方 | 入れ方 |
+| ツール | 確かめ方 | 入れ方 |
 |---|---|---|
 | Node.js 20 以上（npm を含む） | `node --version` | https://nodejs.org の LTS、または `brew install node` / `winget install OpenJS.NodeJS.LTS` |
 | git | `git --version` | macOS は `xcode-select --install`、Windows は https://git-scm.com |

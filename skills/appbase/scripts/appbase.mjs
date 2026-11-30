@@ -4,11 +4,17 @@
 //
 //   appbase.mjs login <https://www.<domain>>    approve this terminal in the browser (start + wait)
 //   appbase.mjs login-start <https://www.<domain>> / login-wait
-//   appbase.mjs logout | whoami | apps | status <app>
+//   appbase.mjs logout | whoami | apps [--prefix <id>] [--after <cursor>] [--all] | status <app>
 //   appbase.mjs new <dir> --id <app_id> --name <表示名> [--no-install]
-//   appbase.mjs check <app_dir> [--spec-only]
-//   appbase.mjs stage <app_dir> [--notes <text>] [--no-build]
-//   appbase.mjs promote <app> --confirm-production
+//   appbase.mjs migrate <app_dir>               opt an existing workspace into cloud source builds (appbase.json)
+//   appbase.mjs pull <app> <dir> [--env prod|staging] [--version <n>] [--no-install]
+//                                              restore a published app's source workspace from the cloud
+//   appbase.mjs check <app_dir> [--spec-only] [--rights]
+//   appbase.mjs request <app_dir>               ask the tenant administrator to allow outside connections
+//   appbase.mjs expose <app> --file <request.json> [--env staging|prod] | expose <app> --status
+//                                              request what an environment lets members read from outside
+//   appbase.mjs stage <app_dir> [--notes <text>] [--no-typecheck] [--no-build]
+//   appbase.mjs promote <app> --confirm-production [--expected-generation <uuid>]
 //   appbase.mjs rollback <app> --env staging|prod [--confirm-production]
 //   appbase.mjs resume|cancel <operation> [--app <app>] [--confirm-production]
 //
@@ -17,22 +23,90 @@
 // moves the credentials directory.
 import { createHash, randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gunzipSync } from 'node:zlib';
 
 const SKILL = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const API = '/_deploy/v1';
+const DEFAULT_TOOLCHAIN = 'v1';
+const TOOLCHAIN_RE = /^v[1-9][0-9]{0,3}$/;
 const MAX_BUNDLE = 16 * 1024 * 1024;
+const MAX_SOURCE_FILE = 512 * 1024;
+const MAX_SOURCE_TOTAL = 2 * 1024 * 1024;
+const MAX_SOURCE_FILES = 500;
+const MAX_DOC_FILES = 20;
+const MAX_DOC_FILE_BYTES = 32 * 1024;
+const MAX_DOC_TOTAL_BYTES = 128 * 1024;
+const MAX_DOC_PATH_LEN = 240;
+const MAX_PROPERTY_KEYS = 200;
+const UI_SRC_EXTS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.css', '.json']);
+const PROPERTY_SCAN_EXTS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs']);
+const SERVER_EXTS = new Set(['.ts', '.js', '.mjs', '.json']);
 const MAX_JSON = 60 * 1024; // the cloud's WAF refuses request bodies over 64 KiB
 const CONFIG_DIR = process.env.APPBASE_CONFIG_DIR || join(homedir(), '.config', 'appbase');
 const CREDENTIALS = join(CONFIG_DIR, 'credentials.json');
 const PENDING = join(CONFIG_DIR, 'pending-login.json');
 
+const UPDATE_CHECK = join(CONFIG_DIR, 'update-check.json');
+const UPDATE_EVERY_MS = 24 * 60 * 60 * 1000;
+const UPDATE_TIMEOUT_MS = 1500;
+
 class Fail extends Error {}
 const say = (...lines) => console.log(lines.join('\n'));
 const sha256 = (data) => createHash('sha256').update(data).digest('hex');
+
+// ---- plugin update check -----------------------------------------------------------------
+// At most once a day, read the version of the published plugin (the manifest's repository on
+// GitHub, or APPBASE_UPDATE_URL) and tell the user when a newer one is out. A plain GET without
+// any user data; the request times out after UPDATE_TIMEOUT_MS and never fails a command.
+// APPBASE_NO_UPDATE_CHECK=1 turns it off.
+const SEMVER = /^(\d+)\.(\d+)\.(\d+)$/;
+function newer(a, b) {
+  const x = SEMVER.exec(a); const y = SEMVER.exec(b);
+  if (!x || !y) return false;
+  for (let i = 1; i <= 3; i++) if (Number(x[i]) !== Number(y[i])) return Number(x[i]) > Number(y[i]);
+  return false;
+}
+function installedManifest() {
+  return readJson(join(SKILL, '..', '..', 'plugin.json'), null);
+}
+function updateSource(manifest) {
+  if (process.env.APPBASE_UPDATE_URL) return process.env.APPBASE_UPDATE_URL;
+  const m = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/.exec(manifest?.repository || '');
+  return m ? `https://raw.githubusercontent.com/${m[1]}/${m[2]}/main/plugin.json` : null;
+}
+async function updateNotice() {
+  try {
+    if (process.env.APPBASE_NO_UPDATE_CHECK === '1') return null;
+    const manifest = installedManifest();
+    const current = manifest?.version;
+    const source = updateSource(manifest);
+    if (!SEMVER.test(current || '') || !source) return null;
+    const cached = readJson(UPDATE_CHECK, {});
+    let latest = cached.source === source && typeof cached.latest === 'string' ? cached.latest : null;
+    const fresh = cached.source === source && Date.now() - Date.parse(cached.checked_at || '') < UPDATE_EVERY_MS;
+    if (!fresh) {
+      try {
+        const res = await fetch(source, { signal: AbortSignal.timeout(UPDATE_TIMEOUT_MS), redirect: 'follow', headers: { accept: 'application/json' } });
+        const version = res.ok ? (await res.json())?.version : null;
+        if (SEMVER.test(version || '')) latest = version;
+      } catch { /* offline or slow: try again tomorrow */ }
+      try { writePrivate(UPDATE_CHECK, { source, checked_at: new Date().toISOString(), latest }); } catch { /* read-only home */ }
+    }
+    if (!latest || !newer(latest, current)) return null;
+    return [
+      `AppBase プラグインの新しいバージョン ${latest} があります（今は ${current}）。利用者に伝えて、更新するか確かめてください。`,
+      '  Claude Code: claude plugin marketplace update appbase && claude plugin update appbase@appbase',
+      '  Codex:       codex plugin marketplace upgrade appbase && codex plugin add appbase@appbase',
+      '  更新したら Claude Code / Codex を起動し直します。',
+    ].join('\n');
+  } catch {
+    return null;
+  }
+}
 
 function parse(argv) {
   const args = [];
@@ -41,7 +115,7 @@ function parse(argv) {
     const a = argv[i];
     if (!a.startsWith('--')) { args.push(a); continue; }
     const key = a.slice(2);
-    if (['confirm-production', 'no-install', 'no-build', 'spec-only', 'open'].includes(key)) flags[key] = true;
+    if (['confirm-production', 'no-install', 'no-build', 'no-typecheck', 'spec-only', 'rights', 'open', 'all', 'status'].includes(key)) flags[key] = true;
     else if (i + 1 < argv.length) flags[key] = argv[++i];
     else throw new Fail(`--${key} に値がありません`);
   }
@@ -102,6 +176,7 @@ async function call(site, method, path, body, { token, allow = [] } = {}) {
   const error = new Fail(message);
   error.status = response.status;
   error.code = data?.error?.code;
+  error.details = data?.error?.details;
   throw error;
 }
 
@@ -185,6 +260,32 @@ function readAppId(text) {
   if (quoted) value = quoted[1];
   return /^[a-z][a-z0-9_]{0,62}$/.test(value) ? value : null;
 }
+/** `icon: <path>` from spec/app.yaml (null without one): plain or quoted, with an optional comment. */
+function readIcon(text) {
+  const line = text.split(/\r?\n/).find((l) => /^icon\s*:/.test(l));
+  if (!line) return null;
+  let value = line.replace(/^icon\s*:\s*/, '').replace(/\s+#.*$/, '').trim();
+  const quoted = value.match(/^"([^"\\]*)"$/) || value.match(/^'([^']*)'$/);
+  if (quoted) value = quoted[1];
+  return value || null;
+}
+/**
+ * Every app shows its icon in the company's app list and as its favicon (spec/app.yaml `icon`):
+ * this tool does not check or publish an app without one. `dist`: the built file must be there.
+ */
+function requireIcon(dir, { dist = false } = {}) {
+  const icon = readIcon(readFileSync(join(dir, 'spec', 'app.yaml'), 'utf8'));
+  const how = 'references/icon.md の手順でアイコンを作ってください（アプリの目的から候補を描いて選ぶ「おまかせ」もできます）';
+  if (!icon) throw new Fail(`アプリのアイコンがありません。spec/app.yaml に icon: icon.svg のように書きます。${how}`);
+  if (!/^[A-Za-z0-9_.-]+(\/[A-Za-z0-9_.-]+)*\.(svg|png)$/.test(icon) || icon.split('/').some((p) => p === '.' || p === '..')) {
+    throw new Fail(`spec/app.yaml の icon（${icon}）は ui/public に置いた .svg か .png のファイルを、icon.svg のように書いてください`);
+  }
+  const places = dist ? ['dist'] : ['public', 'dist'];
+  if (!places.some((p) => lstatSync(join(dir, 'ui', p, icon), { throwIfNoEntry: false })?.isFile())) {
+    throw new Fail(`アイコンのファイル ui/${dist ? 'dist' : 'public'}/${icon} がありません。${how}`);
+  }
+  return icon;
+}
 function appId(dir) {
   const id = readAppId(readFileSync(join(dir, 'spec', 'app.yaml'), 'utf8'));
   if (!id) throw new Fail('spec/app.yaml の id が読めません（英小文字で始まり、英小文字・数字・_ の ID を書いてください）');
@@ -194,11 +295,22 @@ function specSources(dir) {
   const spec = {};
   const add = (rel) => { spec[rel] = readFileSync(join(dir, 'spec', rel), 'utf8'); };
   add('app.yaml');
-  for (const sub of ['entities', 'commands']) {
+  for (const sub of ['entities', 'commands', 'templates']) {
     const at = join(dir, 'spec', sub);
     if (!existsSync(at)) continue;
     for (const entry of readdirSync(at, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
       if (entry.isFile() && /^[^.][^/\\]*\.ya?ml$/.test(entry.name)) add(`${sub}/${entry.name}`);
+      // A template's design (Typst), as text.
+      if (sub === 'templates' && entry.isFile() && /^[a-z0-9_-]+\.typ$/.test(entry.name)) add(`${sub}/${entry.name}`);
+    }
+  }
+  // A template's images, in base64 (the server checks their names, kinds and sizes).
+  const assets = join(dir, 'spec', 'templates', 'assets');
+  if (existsSync(assets)) {
+    for (const entry of readdirSync(assets, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+      if (entry.isFile() && /^[a-z0-9_-]+\.(png|jpe?g|svg|pdf)$/.test(entry.name)) {
+        spec[`templates/assets/${entry.name}`] = readFileSync(join(assets, entry.name)).toString('base64');
+      }
     }
   }
   return spec;
@@ -222,6 +334,340 @@ function distFiles(dir) {
   visit(root);
   return files;
 }
+// Scheduled jobs (spec/app.yaml `jobs`): each job's `code` bundled into one ES module, as the
+// engine bundles it for a local build (job_bundle.rs), sent as `jobs` (job id -> module text).
+// The script has no YAML library: it reads each item of the top-level `jobs:` list as one unit
+// (block style at any indentation, or flow `- { id: .., code: .. }` / `jobs: [ .. ]`) and takes
+// that item's `id` and `code`. The cloud checks that the jobs sent are exactly the spec's, so a
+// misread is refused there rather than published.
+const MAX_JOB = 1024 * 1024;
+const readFail = (why) => new Fail(`spec/app.yaml の jobs が読めません（${why}）`);
+/** `line` without its ` # comment` (a `#` outside quotes, at the start or after a space). */
+function stripComment(line) {
+  let quote = null;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (quote) {
+      if (quote === '"' && c === '\\') i++;
+      else if (c === quote) quote = null;
+    } else if (c === '"' || c === "'") {
+      quote = c;
+    } else if (c === '#' && (i === 0 || /\s/.test(line[i - 1]))) {
+      return line.slice(0, i).trimEnd();
+    }
+  }
+  return line.trimEnd();
+}
+/** Reads a quoted scalar at `text[i]`: `[value, next index]`. */
+function quoted(text, i) {
+  const q = text[i];
+  let value = '';
+  for (let j = i + 1; j < text.length; j++) {
+    const c = text[j];
+    if (q === "'" && c === "'") {
+      if (text[j + 1] === "'") { value += "'"; j++; continue; }
+      return [value, j + 1];
+    }
+    if (q === '"' && c === '"') return [value, j + 1];
+    if (q === '"' && c === '\\') {
+      const e = text[++j];
+      value += { n: '\n', t: '\t', '"': '"', '\\': '\\', '/': '/' }[e] ?? `\\${e}`;
+      continue;
+    }
+    value += c;
+  }
+  throw readFail('閉じていない引用符があります');
+}
+/** A YAML flow value (`{..}`, `[..]`, quoted or plain scalar) of the jobs block. */
+function parseFlow(text) {
+  let i = 0;
+  const space = () => { while (i < text.length && /\s/.test(text[i])) i++; };
+  const scalar = (stops) => {
+    space();
+    if (text[i] === '"' || text[i] === "'") { const [v, next] = quoted(text, i); i = next; return v; }
+    const start = i;
+    while (i < text.length && !stops.includes(text[i]) && !(text[i] === ':' && /[\s,}\]]/.test(text[i + 1] ?? ' '))) i++;
+    return text.slice(start, i).trim();
+  };
+  const value = () => {
+    space();
+    if (text[i] === '{') {
+      i++;
+      const map = {};
+      for (;;) {
+        space();
+        if (text[i] === '}') { i++; return map; }
+        const key = scalar(',}');
+        space();
+        if (text[i] !== ':') throw readFail(`${key} の値がありません`);
+        i++;
+        map[key] = value();
+        space();
+        if (text[i] === ',') i++;
+        else if (text[i] !== '}') throw readFail('{ } が閉じていません');
+      }
+    }
+    if (text[i] === '[') {
+      i++;
+      const list = [];
+      for (;;) {
+        space();
+        if (text[i] === ']') { i++; return list; }
+        list.push(value());
+        space();
+        if (text[i] === ',') i++;
+        else if (text[i] !== ']') throw readFail('[ ] が閉じていません');
+      }
+    }
+    return scalar(',}]');
+  };
+  const out = value();
+  space();
+  if (i < text.length) throw readFail(`読めない書き方です: ${text.slice(i, i + 40)}`);
+  return out;
+}
+const indentOf = (line) => line.length - line.trimStart().length;
+/** The `id` and `code` of a block-style mapping (keys at the first line's indentation). */
+function blockKeys(lines) {
+  const keys = {};
+  const first = lines.find((l) => l.trim());
+  if (first === undefined) return keys;
+  const indent = indentOf(first);
+  for (const line of lines) {
+    if (!line.trim() || indentOf(line) !== indent) continue;
+    const text = line.trim();
+    let key;
+    let rest;
+    if (text[0] === '"' || text[0] === "'") {
+      const [v, next] = quoted(text, 0);
+      key = v;
+      rest = text.slice(next).trimStart();
+      if (rest[0] !== ':') throw readFail(`読めない行です: ${text}`);
+      rest = rest.slice(1);
+    } else {
+      const m = text.match(/^([^:]+?)\s*:(?:\s|$)(.*)$/);
+      if (!m) throw readFail(`読めない行です: ${text}`);
+      key = m[1];
+      rest = m[2];
+    }
+    // Only `id` and `code` are read; a value on its own lines or a `|`, `&`.. form is not.
+    if (key !== 'id' && key !== 'code') continue;
+    const value = rest.trim();
+    keys[key] = /^["']/.test(value) ? parseFlow(value) : /^[|>&*!{[]/.test(value) ? undefined : value;
+  }
+  return keys;
+}
+/** The `[{id, code}]` of spec/app.yaml's `jobs:`, or `[]` when there is none. */
+function readJobs(text) {
+  const lines = text.split(/\r?\n/).map(stripComment);
+  // The key may be quoted (`"jobs":` or `'jobs':`), as YAML allows.
+  const key = /^(?:jobs|"jobs"|'jobs')\s*:/;
+  const start = lines.findIndex((l) => new RegExp(key.source + '(\\s|$)').test(l));
+  if (start < 0) return [];
+  const head = lines[start].replace(key, '').trim();
+  let items;
+  if (head) {
+    // `jobs: [ .. ]`, possibly over the indented lines that follow.
+    let flow = head;
+    for (let k = start + 1; k < lines.length && (!lines[k].trim() || indentOf(lines[k]) > 0); k++) flow += ` ${lines[k].trim()}`;
+    const list = parseFlow(flow);
+    if (!Array.isArray(list)) throw readFail('jobs は一覧にしてください');
+    items = list;
+  } else {
+    // Block style: the items are the `-` lines at the first item's indentation (0 included).
+    const body = [];
+    let itemIndent = null;
+    for (const line of lines.slice(start + 1)) {
+      if (!line.trim()) { body.push(line); continue; }
+      const indent = indentOf(line);
+      const dash = /^-(\s|$)/.test(line.trimStart());
+      if (itemIndent === null) {
+        if (!dash) { if (indent === 0) break; throw readFail('jobs の各ジョブは - で始めてください'); }
+        itemIndent = indent;
+      }
+      if (indent < itemIndent || (indent === itemIndent && !dash)) break;
+      body.push(line);
+    }
+    items = [];
+    for (const line of body) {
+      if (line.trim() && indentOf(line) === itemIndent) {
+        // `- key: v` becomes `  key: v`, so the item's keys line up.
+        items.push([' '.repeat(itemIndent + 1) + line.trimStart().slice(1)]);
+      } else if (items.length) {
+        items.at(-1).push(line);
+      }
+    }
+    items = items.map((item) => {
+      const first = item.find((l) => l.trim());
+      if (first === undefined) return null;
+      const text = first.trim();
+      if (text[0] === '{' || text[0] === '[') return parseFlow(item.map((l) => l.trim()).join(' '));
+      if (text[0] === '"' || text[0] === "'" || /^[^:]+?\s*:(\s|$)/.test(text)) return blockKeys(item);
+      return parseFlow(item.map((l) => l.trim()).join(' '));
+    });
+  }
+  return items.map((item, n) => {
+    const id = item && typeof item === 'object' && !Array.isArray(item) ? item.id : undefined;
+    const code = item && typeof item === 'object' && !Array.isArray(item) ? item.code : undefined;
+    if (typeof id !== 'string' || !id || typeof code !== 'string' || !code) {
+      throw readFail(`${n + 1} 番目のジョブ${typeof id === 'string' && id ? `（${id}）` : ''}に id と code を書いてください`);
+    }
+    return { id, code };
+  });
+}
+/** The real directories a job's bundle may read from: the app (`dir`, already real; packages
+ * installed in it are inside it) and, outside it, only the AppBase SDK the app is linked to: a
+ * package that says it is `@appbase/sdk`. */
+function allowedRoots(dir, modules) {
+  const roots = [dir];
+  let real;
+  try { real = realpathSync(join(modules, '@appbase', 'sdk')); } catch { return roots; }
+  let named = false;
+  try { named = JSON.parse(readFileSync(join(real, 'package.json'), 'utf8')).name === '@appbase/sdk'; } catch { named = false; }
+  const within = (a, b) => a === b || a.startsWith(b + sep);
+  if (named && statSync(real).isDirectory() && !within(dir, real) && !within(real, dir)) roots.push(real);
+  return roots;
+}
+/** Every input of esbuild's metafile (paths relative to `cwd`) must be a file under one of
+ * `roots`, links followed. esbuild's `<..>` virtual inputs are refused, except a `data:` URL
+ * import, whose text is part of the importing file that is itself checked. */
+function checkInputs(id, metafile, cwd, roots) {
+  let inputs;
+  try { inputs = JSON.parse(metafile).inputs; } catch { inputs = null; }
+  if (!inputs || typeof inputs !== 'object') throw new Fail(`ジョブ ${id} を束ねたファイルの一覧を読めません`);
+  for (const name of Object.keys(inputs)) {
+    if (name.startsWith('<data:') && name.endsWith('>')) continue;
+    let real = null;
+    try { real = realpathSync(resolve(cwd, name)); if (!statSync(real).isFile()) real = null; } catch { real = null; }
+    if (!real || !roots.some((root) => real.startsWith(root + sep))) {
+      throw new Fail(`ジョブ ${id} が読み込む ${name.slice(0, 300)} はアプリの外のファイルです。アプリの中のファイルと、アプリの外では AppBase の SDK（@appbase/sdk）だけを読み込めます`);
+    }
+  }
+}
+/** The npm packages a build takes in (#219), as {name, version} sorted by name then version
+ * without repeats. With ui/.build-meta.json (esbuild's metafile, which the template's build.mjs
+ * writes) newer than the build: each file it and the jobs took in from node_modules/, as
+ * ui/package-lock.json records that package (development ones too: they are served; links,
+ * as the SDK, not). Without it: every package installed for use (not dev, not a link). The
+ * engine reads them the same way (cloud/advisories.rs from_inputs and from_lockfile); both are
+ * tested on plugin/test/fixtures. The deploy API checks the list against the open
+ * vulnerability database (OSV) and refuses known vulnerable versions. */
+const NPM_NAME = /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
+const UI_META = join('ui', '.build-meta.json');
+function readLock(dir) {
+  const path = join(dir, 'ui', 'package-lock.json');
+  let st;
+  try { st = lstatSync(path); } catch { throw new Fail('ui/package-lock.json がありません。cd ui && npm install してから公開してください'); }
+  if (!st.isFile() || st.size > 8 * 1024 * 1024) throw new Fail('ui/package-lock.json は 8 MiB までの通常のファイルにしてください');
+  let lock;
+  try { lock = JSON.parse(readFileSync(path, 'utf8')); } catch { throw new Fail('ui/package-lock.json を読めません'); }
+  if (!(lock.lockfileVersion >= 2)) throw new Fail('ui/package-lock.json が古い形式です。npm 7 以上で npm install をやり直してください');
+  if (!lock.packages || typeof lock.packages !== 'object') throw new Fail('ui/package-lock.json に packages がありません');
+  return lock.packages;
+}
+const lockPackage = (key, entry) => {
+  const at = key.lastIndexOf('node_modules/');
+  if (at < 0 || !entry || typeof entry.version !== 'string') return null;
+  return { name: typeof entry.name === 'string' ? entry.name : key.slice(at + 'node_modules/'.length), version: entry.version };
+};
+/** The lock key of the package an input path is in: from the first node_modules/ (a job's
+ * inputs start with ui/) to the package's folder after the last one (@scope/name is two). */
+function packageKey(input) {
+  const first = input.indexOf('node_modules/');
+  if (first < 0) return null;
+  const path = input.slice(first);
+  const last = path.lastIndexOf('node_modules/') + 'node_modules/'.length;
+  const parts = path.slice(last).split('/');
+  if (!parts[0]) return null;
+  let name = parts[0];
+  if (name.startsWith('@')) { if (!parts[1]) return null; name = `${name}/${parts[1]}`; }
+  return path.slice(0, last) + name;
+}
+function sortedPackages(seen) {
+  // Byte order, as the engine sorts its strings.
+  const bytes = (s) => Buffer.from(s, 'utf8');
+  const list = [...seen.values()].sort((a, b) => Buffer.compare(bytes(a.name), bytes(b.name)) || Buffer.compare(bytes(a.version), bytes(b.version)));
+  if (list.length > 2000) throw new Fail('依存パッケージが多すぎます（2000 まで）');
+  for (const p of list) {
+    if (p.name.length > 214 || !NPM_NAME.test(p.name) || !/^[0-9][0-9A-Za-z.+-]{0,63}$/.test(p.version)) {
+      throw new Fail(`依存パッケージの名前か版が読めません: ${p.name.slice(0, 80)}@${p.version.slice(0, 40)}`);
+    }
+  }
+  return list;
+}
+function lockPackages(dir) {
+  const seen = new Map();
+  for (const [key, entry] of Object.entries(readLock(dir))) {
+    if (!entry || entry.dev === true || entry.link === true) continue;
+    const p = lockPackage(key, entry);
+    if (p) seen.set(`${p.name}\u0000${p.version}`, p);
+  }
+  return sortedPackages(seen);
+}
+function usedPackages(dir, inputs) {
+  const lock = readLock(dir);
+  const seen = new Map();
+  for (const input of inputs) {
+    const key = packageKey(input);
+    if (!key) continue;
+    const entry = lock[key];
+    if (!entry) throw new Fail(`ビルドに取り込まれた ${key.slice(0, 200)} が ui/package-lock.json にありません。cd ui && npm install し直してから公開してください`);
+    if (entry.link === true) continue;
+    const p = lockPackage(key, entry);
+    if (!p) throw new Fail(`ui/package-lock.json の ${key.slice(0, 200)} に版がありません`);
+    seen.set(`${p.name}\u0000${p.version}`, p);
+  }
+  return sortedPackages(seen);
+}
+/** What the build took in, when its metafile is there and not older than the build. */
+function buildPackages(dir, jobInputs) {
+  const meta = join(dir, UI_META);
+  let st, built;
+  try { st = lstatSync(meta); } catch { st = null; }
+  try { built = statSync(join(dir, 'ui', 'dist', 'index.html')).mtimeMs; } catch { built = null; }
+  if (!st || !st.isFile() || st.size > 16 * 1024 * 1024 || built === null || st.mtimeMs + 60_000 < built) return lockPackages(dir);
+  let inputs;
+  try { inputs = JSON.parse(readFileSync(meta, 'utf8')).inputs; } catch { inputs = null; }
+  if (!inputs || typeof inputs !== 'object') throw new Fail('ui/.build-meta.json を読めません。cd ui && npm run build し直してください');
+  return usedPackages(dir, [...Object.keys(inputs), ...jobInputs]);
+}
+function bundleJobs(dir, taken = []) {
+  const jobs = readJobs(readFileSync(join(dir, 'spec', 'app.yaml'), 'utf8'));
+  if (!jobs.length) return {};
+  const modules = join(dir, 'ui', 'node_modules');
+  const esbuild = join(modules, '.bin', process.platform === 'win32' ? 'esbuild.cmd' : 'esbuild');
+  if (!existsSync(esbuild)) throw new Fail('ジョブを束ねる esbuild がありません。ui で npm install してから公開してください');
+  const roots = allowedRoots(dir, modules);
+  const out = mkdtempSync(join(tmpdir(), 'appbase-jobs-'));
+  try {
+    const bundled = {};
+    for (const job of jobs) {
+      if (!/^[a-z][a-z0-9_]{0,39}$/.test(job.id)) throw new Fail(`spec/app.yaml のジョブ ID が読めません: ${job.id}`);
+      let real;
+      try { real = realpathSync(resolve(dir, job.code)); } catch { throw new Fail(`ジョブ ${job.id} の code ${job.code} がありません`); }
+      if (!real.startsWith(dir + sep) || !lstatSync(real).isFile()) throw new Fail(`ジョブ ${job.id} の code ${job.code} はアプリの中のファイルにしてください`);
+      const target = join(out, `${job.id}.mjs`);
+      const meta = join(out, `${job.id}.meta.json`);
+      try {
+        execFileSync(esbuild, [real, '--bundle', '--platform=node', '--format=esm', '--target=node22', '--log-level=error', `--outfile=${target}`, `--metafile=${meta}`], {
+          cwd: dir, env: { ...process.env, NODE_PATH: modules }, stdio: ['ignore', 'ignore', 'pipe'], shell: process.platform === 'win32',
+        });
+      } catch (e) {
+        throw new Fail(`ジョブ ${job.id} を束ねられませんでした:\n${String(e.stderr || e.message).trim().slice(0, 4000)}`);
+      }
+      let metafile;
+      try { metafile = readFileSync(meta, 'utf8'); } catch { throw new Fail(`ジョブ ${job.id} を束ねたファイルの一覧を読めません`); }
+      checkInputs(job.id, metafile, dir, roots);
+      taken.push(...Object.keys(JSON.parse(metafile).inputs));
+      const bytes = readFileSync(target);
+      if (bytes.length > MAX_JOB) throw new Fail(`ジョブ ${job.id} を束ねたコードが ${bytes.length} バイトで、上限の 1 MiB を超えています`);
+      bundled[job.id] = bytes.toString('utf8');
+    }
+    return bundled;
+  } finally {
+    rmSync(out, { recursive: true, force: true });
+  }
+}
 function npm(dir, args) {
   execFileSync(process.platform === 'win32' ? 'npm.cmd' : 'npm', args, { cwd: dir, stdio: 'inherit' });
 }
@@ -243,6 +689,8 @@ function create(dirArg, flags) {
     cpSync(join(assets, 'template'), tmp, { recursive: true });
     cpSync(join(assets, 'sdk'), join(tmp, 'ui', 'vendor', 'appbase-sdk'), { recursive: true });
     const reference = readFileSync(join(assets, 'spec-README.md'), 'utf8');
+    // The separate references the AppSpec core points to (reference/<name>.md, beside AGENTS.md).
+    cpSync(join(assets, 'spec-reference'), join(tmp, 'reference'), { recursive: true });
     // The display name is quoted for each format it lands in: a YAML (JSON) string, HTML text.
     const html = name.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
     const named = { 'spec/app.yaml': JSON.stringify(name), 'ui/public/index.html': html };
@@ -267,6 +715,8 @@ function create(dirArg, flags) {
       'run `cd ui && npm run check` (validates spec/, type-checks and builds\n  the UI)',
       'run the AppBase skill\'s `appbase.mjs check .` (the cloud validates spec/, type-checks\n  and builds the UI)',
     ]]);
+    fill('docs/app.md');
+    writeFileSync(join(tmp, 'appbase.json'), JSON.stringify({ toolchain: DEFAULT_TOOLCHAIN }, null, 2) + '\n');
     if (!flags['no-install']) npm(join(tmp, 'ui'), ['install', '--no-audit', '--no-fund']);
     execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: tmp });
     execFileSync('git', ['add', '-A'], { cwd: tmp });
@@ -279,36 +729,649 @@ function create(dirArg, flags) {
     rmSync(tmp, { recursive: true, force: true });
     throw e;
   }
-  say(`作りました: ${dir}（アプリ ID: ${id}）`, '次: spec/ と ui/src/ を書き、appbase.mjs check で検査してください。');
+  say(`作りました: ${dir}（アプリ ID: ${id}）`, '次: spec/・ui/src/・docs/app.md を書き、appbase.mjs check で検査してください。');
+}
+
+function collectDocs(dir) {
+  const root = join(dir, 'docs');
+  const st = lstatSync(root, { throwIfNoEntry: false });
+  if (!st) return {};
+  if (!st.isDirectory()) throw new Fail('docs は実際のフォルダである必要があります（リンクは使えません）');
+  regularTree(root);
+  const out = {};
+  const seenLower = new Set();
+  const entries = [];
+  let total = 0;
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const walk = (at) => {
+    for (const entry of readdirSync(at, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+      if (entry.name.startsWith('.') || entry.name === 'node_modules') {
+        throw new Fail(`docs に隠しファイルや node_modules は含められません: ${entry.name}`);
+      }
+      const full = join(at, entry.name);
+      if (entry.isDirectory()) { walk(full); continue; }
+      const rel = relative(root, full).split(sep).join('/');
+      if (!isSafeRelPath(rel) || rel.length > MAX_DOC_PATH_LEN) throw new Fail(`docs に不正なパスがあります: ${rel}`);
+      if (!rel.endsWith('.md')) throw new Fail(`docs 配下は小文字 .md のみ配置できます: docs/${rel}`);
+      const lower = rel.toLowerCase();
+      if (seenLower.has(lower)) throw new Fail(`大文字・小文字違いの重複ファイルがあります: docs/${rel}`);
+      seenLower.add(lower);
+      const raw = readFileSync(full);
+      if (raw.length > MAX_DOC_FILE_BYTES) throw new Fail(`docs/${rel} が大きすぎます（32 KiB まで）`);
+      if (raw.includes(0)) throw new Fail(`docs/${rel} に NUL バイトは使えません`);
+      let text;
+      try { text = decoder.decode(raw); } catch { throw new Fail(`docs/${rel} は UTF-8 テキストである必要があります`); }
+      total += raw.length;
+      if (entries.length + 1 > MAX_DOC_FILES) throw new Fail(`docs/ のファイル数が上限（${MAX_DOC_FILES} 件）を超えています`);
+      if (total > MAX_DOC_TOTAL_BYTES) throw new Fail('docs/ の合計が大きすぎます（128 KiB まで）');
+      entries.push([rel, text]);
+    }
+  };
+  walk(root);
+  entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  for (const [k, v] of entries) out[k] = v;
+  return out;
+}
+
+function extractPropertyKeys(dir) {
+  const root = join(dir, 'ui', 'src');
+  const st = lstatSync(root, { throwIfNoEntry: false });
+  if (!st?.isDirectory()) return [];
+  const keys = new Set();
+  const re = /(?<![A-Za-z0-9_])properties\s*\.\s*get\s*\(\s*(?:"([^"\\\u0000-\u001f\u007f]{1,120})"|'([^'\\\u0000-\u001f\u007f]{1,120})')\s*\)/g;
+  const walk = (at) => {
+    for (const entry of readdirSync(at, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+      if (entry.name.startsWith('.') || entry.name === 'node_modules' || entry.isSymbolicLink()) continue;
+      const full = join(at, entry.name);
+      if (entry.isDirectory()) { walk(full); continue; }
+      if (!entry.isFile() || !PROPERTY_SCAN_EXTS.has(extname(entry.name).toLowerCase())) continue;
+      let fst;
+      try { fst = lstatSync(full); } catch { continue; }
+      if (!fst.isFile() || fst.size > MAX_SOURCE_FILE) continue;
+      const text = readFileSync(full, 'utf8');
+      re.lastIndex = 0;
+      let m;
+      while ((m = re.exec(text)) !== null) {
+        keys.add(m[1] ?? m[2]);
+      }
+    }
+  };
+  walk(root);
+  return [...keys].sort().slice(0, MAX_PROPERTY_KEYS);
+}
+
+function formatWarning(w) {
+  if (typeof w === 'string') return w;
+  if (w && typeof w === 'object' && typeof w.message === 'string') {
+    const where = w.file || w.target || '';
+    const tag = w.rule || w.code || '';
+    return `${w.message}${where ? ` (${where})` : ''}${tag ? ` [${tag}]` : ''}`;
+  }
+  return JSON.stringify(w);
+}
+
+function printDocCheck(dc) {
+  if (!dc || typeof dc !== 'object' || dc.ok === false) return;
+  if (dc.floor) {
+    if (dc.floor.passes_prod_floor) {
+      say('ドキュメント（docs/app.md）: 本番公開の基準を満たしています。');
+    } else {
+      const reasons = [];
+      if (!dc.floor.has_app_md) reasons.push('docs/app.md がありません');
+      if (dc.floor.has_template_marker) reasons.push('初期テンプレートマーカー <!-- appbase-doc-template --> が残っています');
+      if (!dc.floor.has_overview_content) reasons.push('「## 概要と業務の流れ」に 20 文字以上の説明がありません');
+      say(`ドキュメント（docs/app.md）: 本番公開の基準を満たしていません（${reasons.join('、')}）。本番へ出す前に補完してください。`);
+    }
+  }
+  for (const w of dc.warnings || []) say(`ドキュメントの注意: ${formatWarning(w)}`);
 }
 
 async function check(dirArg, flags) {
   const dir = appDir(dirArg);
   const spec = specSources(dir);
+  const docs = collectDocs(dir);
+  const propertyKeys = extractPropertyKeys(dir);
   const body = { spec };
+  if (Object.keys(docs).length) body.docs = docs;
+  if (propertyKeys.length) body.property_keys = propertyKeys;
   let ok = true;
-  if (Buffer.byteLength(JSON.stringify(body), 'utf8') > MAX_JSON) {
+  const specOnly = { spec };
+  const sendBody = Buffer.byteLength(JSON.stringify(body), 'utf8') <= MAX_JSON
+    ? body
+    : (Buffer.byteLength(JSON.stringify(specOnly), 'utf8') <= MAX_JSON ? specOnly : null);
+  if (!sendBody) {
     say('spec が大きいため、事前の検査は省きます（公開のときに同じ検査が行われます）。');
   } else {
+    if (sendBody !== body) {
+      say('docs/ が大きいため、ドキュメントの事前検査は省きます（stage のクラウドビルド時に検査されます）。');
+    }
     const site = currentSite(flags);
-    const { data } = await call(site, 'POST', '/check', body, { token: tokenFor(site) });
+    const { data } = await call(site, 'POST', '/check', sendBody, { token: tokenFor(site) });
     for (const e of data.errors || []) say(`エラー: ${e}`);
-    for (const w of data.warnings || []) say(`注意: ${typeof w === 'string' ? w : JSON.stringify(w)}`);
+    for (const w of data.warnings || []) say(`注意: ${formatWarning(w)}`);
+    printDocCheck(data.doc_check);
+    // Rights: findings always, the whole list (who may see and change what) with --rights.
+    const findings = data.rights?.findings || [];
+    for (const f of findings) say(`${f.level === 'error' ? '権限の誤り' : '権限の確認'}: ${f.text}`);
+    if (flags.rights && typeof data.rights_text === 'string') say('', '権限の一覧:', data.rights_text.trimEnd());
     ok = data.ok;
     say(ok ? `spec の検査に合格しました（${data.app}）。` : 'spec の検査でエラーがありました。');
   }
   if (!flags['spec-only']) npm(join(dir, 'ui'), ['run', 'check']);
   if (!ok) throw new Fail('spec を直してから、もう一度 check してください');
+  say(`アイコン: ${requireIcon(dir)}`);
+}
+
+// Outside connections the tenant's policy does not allow yet: one request per connection, decided
+// by the tenant administrator on the organization page (docs/connections-design.md §12.3).
+const REASONS = { needs_request: '申請が必要です', requested: '申請中（テナントの管理者の承認待ち）', rejected: '却下されました（定義を直して申請し直す）', unavailable: 'この環境ではまだ外部アクセスの方針を確かめられません' };
+const REQUEST_STATES = { pending: '申請中', approved: '承認済み', rejected: '却下', withdrawn: '取り下げ', revoked: '取り消し済み' };
+
+async function request(dirArg, flags) {
+  const dir = appDir(dirArg);
+  const app = appId(dir);
+  const body = { spec: specSources(dir) };
+  if (Buffer.byteLength(JSON.stringify(body), 'utf8') > MAX_JSON) throw new Fail('spec が大きすぎて申請を送れません（60 KiB まで）');
+  const site = currentSite(flags);
+  const { data } = await call(site, 'POST', `/apps/${app}/external-access-requests`, body, { token: tokenFor(site) });
+  const allowed = data?.allowed || [];
+  const requests = data?.requests || [];
+  for (const id of allowed) say(`${id}: 許可されています（申請は要りません）`);
+  for (const r of requests) say(`${r.connection}: ${REQUEST_STATES[r.state] || r.state}（申請 ${r.id}）`);
+  if (!allowed.length && !requests.length) say('外部の接続はありません。申請は要りません。');
+  if (requests.some((r) => r.state === 'pending')) say('', 'テナントの管理者が組織ページの「外部アクセス」で承認すると公開できます。承認の後に、もう一度 stage してください。');
+}
+
+// Outside reads with members' tokens (docs/app-api-mcp-design.md 4): the app owner requests what one
+// environment exposes (summaries and lists), checked against the build it runs now; a tenant
+// administrator approves AppBase's plain description on the organization page.
+const EXPOSURE_KEYS = ['env', 'description', 'summaries', 'lists'];
+const EXPOSURE_STATES = { pending: '許可待ち', approved: '許可済み', rejected: '却下', withdrawn: '取り下げ', revoked: '取り消し済み' };
+const ENV_LABELS = { staging: 'ステージング', prod: '本番' };
+
+function exposureRequest(file, env) {
+  let value;
+  try { value = JSON.parse(readFileSync(file, 'utf8')); } catch (e) {
+    throw new Fail(e.code === 'ENOENT' ? `${file} がありません` : `${file} は JSON ではありません`);
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Fail(`${file} は JSON のオブジェクトではありません`);
+  const unknownKeys = Object.keys(value).filter((k) => !EXPOSURE_KEYS.includes(k));
+  if (unknownKeys.length) throw new Fail(`申請に書けるのは ${EXPOSURE_KEYS.join('・')} だけです: ${unknownKeys.join('、')}`);
+  if (env) {
+    if (value.env !== undefined && value.env !== env) throw new Fail(`--env ${env} と申請の env ${value.env} が違います`);
+    value.env = env;
+  }
+  if (!['staging', 'prod'].includes(value.env)) throw new Fail('申請の env（または --env）は staging か prod です');
+  if (Buffer.byteLength(JSON.stringify(value), 'utf8') > MAX_JSON) throw new Fail('申請が大きすぎます（60 KiB まで）');
+  return value;
+}
+
+// The plain description the tenant administrator reads before approving.
+function describeExposure(d, open) {
+  if (!d || typeof d !== 'object') return;
+  if (d.heading) say(`  ${d.heading}`);
+  if (d.description) say(`  説明: ${d.description}`);
+  for (const e of d.entries || []) say(`  - ${e.text}${open && e.open === false ? '（閉じています）' : ''}`);
+}
+
+async function expose(app, flags) {
+  if (!app || !/^[a-z][a-z0-9_]{0,62}$/.test(app)) throw new Fail('使い方: appbase.mjs expose <アプリID> --file <申請の JSON> [--env staging|prod]、または expose <アプリID> --status');
+  if (flags.status && flags.file) throw new Fail('--file と --status は一緒に使えません');
+  if (!flags.status && !flags.file) throw new Fail('--file <申請の JSON> か --status を指定してください');
+  if (flags.env && !flags.file) throw new Fail('--env は --file と一緒に使います');
+  const site = currentSite(flags);
+  const token = tokenFor(site);
+  if (flags.file) {
+    const body = exposureRequest(flags.file, flags.env);
+    const { data } = await call(site, 'POST', `/apps/${app}/api-exposures`, body, { token });
+    say(`申請しました（申請 ${data.id}）。テナントの管理者が管理画面の組織ページ「外からの読み取り」で許可すると、メンバーが自分のアクセストークンで外から読めます。`);
+    describeExposure(data.description, false);
+    return;
+  }
+  const { data } = await call(site, 'GET', `/apps/${app}/api-exposures`, undefined, { token });
+  const rows = data?.exposures || [];
+  if (!rows.length) say(`${app}: 申請はありません`);
+  for (const row of rows) {
+    say(`${ENV_LABELS[row.env] || row.env}: ${EXPOSURE_STATES[row.state] || row.state}（申請 ${row.id}、${row.requested_at}）`);
+    if (row.state === 'approved' || row.state === 'pending') describeExposure(row.description, row.state === 'approved');
+    for (const key of row.closed || []) say(`  閉じています（定義が変わったため。申請し直して許可を受けてください）: ${key}`);
+  }
+}
+
+// A publication refused for outside connections: which, why, and what to do.
+function externalAccessHelp(e) {
+  if (e?.code !== 'external_access_required') return;
+  for (const d of e.details || []) console.error(`  ${d.connection}: ${REASONS[d.reason] || d.reason}`);
+  // Where the policy cannot be checked yet, no request helps.
+  if ((e.details || []).some((d) => d.reason === 'unavailable')) {
+    console.error('appbase: 申請しても通りません。接続を外した版を公開するか、環境が整うのを待ってください');
+    return;
+  }
+  console.error('appbase: appbase.mjs request <アプリのフォルダ> で申請し、テナントの管理者の承認を待ってから、もう一度実行してください');
+}
+
+// ---- cloud source builds (appbase.json / migrate / pull) ---------------------------------
+function readAppBaseConfig(dir) {
+  const path = join(dir, 'appbase.json');
+  let st;
+  try { st = lstatSync(path); } catch { return null; }
+  if (!st.isFile()) throw new Fail('appbase.json は通常のファイルにしてください');
+  let cfg;
+  try { cfg = JSON.parse(readFileSync(path, 'utf8')); } catch { throw new Fail('appbase.json を JSON として読めません'); }
+  if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) throw new Fail('appbase.json の形式が違います');
+  const unknownKeys = Object.keys(cfg).filter((k) => k !== 'toolchain');
+  if (unknownKeys.length) throw new Fail(`appbase.json に未知の項目があります: ${unknownKeys.join('、')}`);
+  if (typeof cfg.toolchain !== 'string' || !TOOLCHAIN_RE.test(cfg.toolchain)) {
+    throw new Fail(`appbase.json の toolchain（${String(cfg.toolchain)}）が正しくありません`);
+  }
+  return { toolchain: cfg.toolchain };
+}
+
+function toolchainAssetDir(toolchain) {
+  const dir = join(SKILL, 'assets', 'toolchains', toolchain);
+  if (!existsSync(join(dir, 'ui', 'package.json'))) {
+    throw new Fail(`このプラグインはツールチェーン ${toolchain} に対応していません。プラグインを更新してください`);
+  }
+  return dir;
+}
+
+function readAppName(text, fallback) {
+  const line = text.split(/\r?\n/).find((l) => /^name\s*:/.test(l));
+  if (!line) return fallback;
+  let value = line.replace(/^name\s*:\s*/, '').replace(/\s+#.*$/, '').trim();
+  if (value.startsWith('"') && value.endsWith('"')) {
+    try { return JSON.parse(value); } catch { /* fall through */ }
+  }
+  if (value.startsWith("'") && value.endsWith("'")) return value.slice(1, -1).replace(/''/g, "'");
+  return value || fallback;
+}
+
+function isSafeRelPath(rel) {
+  if (typeof rel !== 'string' || !rel || rel.length > 240 || rel.startsWith('/') || rel.includes('\\') || rel.includes('\0')) return false;
+  const parts = rel.split('/');
+  return parts.every((p) => p && p !== '.' && p !== '..' && !p.startsWith('.'));
+}
+
+function collectTextTree(root, label, exts, state) {
+  const out = {};
+  if (!existsSync(root)) return out;
+  const st = lstatSync(root);
+  if (!st.isDirectory()) throw new Fail(`${label} は実際のフォルダである必要があります（リンクは使えません）`);
+  regularTree(root);
+  const entries = [];
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+      if (entry.name.startsWith('.') || entry.name === 'node_modules') {
+        throw new Fail(`${label} に隠しファイルや node_modules は含められません: ${entry.name}`);
+      }
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) { walk(full); continue; }
+      const rel = relative(root, full).split(sep).join('/');
+      if (!isSafeRelPath(rel)) throw new Fail(`${label} に不正なパスがあります: ${rel}`);
+      const ext = extname(rel).toLowerCase();
+      if (!exts.has(ext)) throw new Fail(`${label} に使えない拡張子のファイルがあります: ${rel}`);
+      const lower = `${label}/${rel}`.toLowerCase();
+      if (state.seenLower.has(lower)) throw new Fail(`大文字・小文字違いの重複ファイルがあります: ${label}/${rel}`);
+      state.seenLower.add(lower);
+      const raw = readFileSync(full);
+      if (raw.length > MAX_SOURCE_FILE) throw new Fail(`${label}/${rel} が大きすぎます（512 KiB まで）`);
+      state.files += 1;
+      state.bytes += raw.length;
+      if (state.files > MAX_SOURCE_FILES) throw new Fail(`ソースファイル数が上限（${MAX_SOURCE_FILES} 件）を超えています`);
+      if (state.bytes > MAX_SOURCE_TOTAL) throw new Fail('ソースファイルの合計が大きすぎます（2 MiB まで）');
+      entries.push([rel, raw.toString('utf8')]);
+    }
+  };
+  walk(root);
+  entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  for (const [k, v] of entries) out[k] = v;
+  return out;
+}
+
+function collectPublicFiles(dir) {
+  const root = join(dir, 'ui', 'public');
+  const st = lstatSync(root, { throwIfNoEntry: false });
+  if (!st?.isDirectory()) throw new Fail('ui/public は実際のフォルダである必要があります（リンクは使えません）');
+  regularTree(root);
+  const out = {};
+  let total = 0;
+  const entries = [];
+  const walk = (at) => {
+    for (const entry of readdirSync(at, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+      if (entry.name.startsWith('.')) throw new Fail(`ui/public に隠しファイルは含められません: ${entry.name}`);
+      const full = join(at, entry.name);
+      if (entry.isDirectory()) { walk(full); continue; }
+      const rel = relative(root, full).split(sep).join('/');
+      if (!isSafeRelPath(rel)) throw new Fail(`ui/public に不正なパスがあります: ${rel}`);
+      const bytes = readFileSync(full);
+      total += bytes.length;
+      if (bytes.length > 3 * 1024 * 1024 || total > MAX_BUNDLE * 0.7) {
+        throw new Fail('ui/public が大きすぎます（1 ファイル 3 MiB まで、全体で約 11 MiB まで）');
+      }
+      entries.push([rel, bytes.toString('base64')]);
+    }
+  };
+  walk(root);
+  entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  for (const [k, v] of entries) out[k] = v;
+  if (!('index.html' in out)) throw new Fail('ui/public/index.html がありません');
+  return out;
+}
+
+function collectSourceUpload(dir, toolchain) {
+  const state = { files: 0, bytes: 0, seenLower: new Set() };
+  const ui_src = collectTextTree(join(dir, 'ui', 'src'), 'ui/src', UI_SRC_EXTS, state);
+  if (!('main.tsx' in ui_src)) throw new Fail('ui/src/main.tsx がありません');
+  const server = collectTextTree(join(dir, 'server'), 'server', SERVER_EXTS, state);
+  const ui_public = collectPublicFiles(dir);
+  const spec = specSources(dir);
+  const docs = collectDocs(dir);
+  const hasDocs = Object.keys(docs).length > 0;
+  const payload = { format: hasDocs ? 2 : 1, toolchain, spec, ui_src, ui_public };
+  if (Object.keys(server).length) payload.server = server;
+  if (hasDocs) payload.docs = docs;
+  return payload;
+}
+
+function buildErrorHelp(e) {
+  if (!Array.isArray(e?.details) || !e.details.length) return;
+  if (!['build_error', 'unsupported_toolchain', 'size_limit_exceeded', 'missing_entry', 'forbidden_path', 'forbidden_extension'].includes(e.code)) return;
+  for (const d of e.details) {
+    const loc = d.file ? `${d.file}${d.line ? `:${d.line}${d.column ? `:${d.column}` : ''}` : ''}: ` : '';
+    console.error(`  ${loc}${d.reason || JSON.stringify(d)}`);
+  }
+}
+
+const LEGACY_STANDARD_BUILDS = [
+  `import { build } from "esbuild";
+import { cpSync, mkdirSync, rmSync } from "node:fs";
+
+rmSync("dist", { recursive: true, force: true });
+mkdirSync("dist");
+await build({
+  entryPoints: ["src/main.tsx"],
+  bundle: true,
+  minify: true,
+  format: "esm",
+  target: "es2022",
+  outfile: "dist/app.js",
+  logLevel: "warning",
+});
+cpSync("public", "dist", { recursive: true });`,
+  `import { build } from "esbuild";
+import { cpSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+
+rmSync("dist", { recursive: true, force: true });
+mkdirSync("dist");
+const result = await build({
+  entryPoints: ["src/main.tsx"],
+  bundle: true,
+  minify: true,
+  format: "esm",
+  target: "es2022",
+  outfile: "dist/app.js",
+  logLevel: "warning",
+  metafile: true,
+});
+// What the build took in: publishing checks only these packages for known vulnerabilities.
+writeFileSync(".build-meta.json", JSON.stringify(result.metafile));
+cpSync("public", "dist", { recursive: true });`,
+];
+
+function normalizeSourceText(text) {
+  return text.replace(/\r\n/g, '\n').trim();
+}
+
+function assertRealSourceDirs(dir) {
+  for (const rel of ['ui', 'ui/src', 'ui/public']) {
+    const st = lstatSync(join(dir, rel), { throwIfNoEntry: false });
+    if (!st?.isDirectory()) {
+      throw new Fail(`${rel} は実際のフォルダである必要があります（リンクは使えません）: ${dir}`);
+    }
+  }
+  const srv = lstatSync(join(dir, 'server'), { throwIfNoEntry: false });
+  if (srv && !srv.isDirectory()) {
+    throw new Fail(`server は実際のフォルダである必要があります（リンクは使えません）: ${dir}`);
+  }
+}
+
+function migrate(dirArg) {
+  const dir = appDir(dirArg);
+  const docsPath = join(dir, 'docs');
+  const docsSt = lstatSync(docsPath, { throwIfNoEntry: false });
+  if (docsSt && !docsSt.isDirectory()) {
+    throw new Fail(`docs は実際のフォルダである必要があります（リンクは使えません）: ${dir}`);
+  }
+  const hasAppDoc = lstatSync(join(dir, 'docs', 'app.md'), { throwIfNoEntry: false })?.isFile();
+  const existing = readAppBaseConfig(dir);
+  if (existing) {
+    say(`すでにオンラインソースビルドへ移行済みです（appbase.json: toolchain ${existing.toolchain}）。`);
+    if (!hasAppDoc) {
+      say('案内: docs/app.md がまだありません。AI に既存コードから下書きを作成してもらってから本番公開してください。');
+    }
+    return;
+  }
+  const tcDir = toolchainAssetDir(DEFAULT_TOOLCHAIN);
+  assertRealSourceDirs(dir);
+  regularTree(join(dir, 'ui', 'src'));
+  regularTree(join(dir, 'ui', 'public'));
+  const pkgPath = join(dir, 'ui', 'package.json');
+  if (!lstatSync(pkgPath, { throwIfNoEntry: false })?.isFile()) throw new Fail('ui/package.json がありません');
+  const stdPkg = JSON.parse(readFileSync(join(tcDir, 'ui', 'package.json'), 'utf8'));
+  const appPkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+  const allowedDeps = new Set(Object.keys(stdPkg.dependencies || {}));
+  const allowedDev = new Set(Object.keys(stdPkg.devDependencies || {}));
+  const extraDeps = Object.keys(appPkg.dependencies || {}).filter((k) => !allowedDeps.has(k));
+  const extraDev = Object.keys(appPkg.devDependencies || {}).filter((k) => !allowedDev.has(k));
+  if (extraDeps.length || extraDev.length) {
+    throw new Fail(
+      `標準テンプレートにない依存パッケージがあります（${[...extraDeps, ...extraDev].join('、')}）。クラウドビルドでは固定ライブラリ（React・@appbase/sdk）のみ使えるため、外してから migrate してください`,
+    );
+  }
+  const buildPath = join(dir, 'ui', 'build.mjs');
+  if (!lstatSync(buildPath, { throwIfNoEntry: false })?.isFile()) throw new Fail('ui/build.mjs がありません');
+  const stdBuild = normalizeSourceText(readFileSync(join(tcDir, 'ui', 'build.mjs'), 'utf8'));
+  const appBuild = normalizeSourceText(readFileSync(buildPath, 'utf8'));
+  if (appBuild !== stdBuild) {
+    if (LEGACY_STANDARD_BUILDS.includes(appBuild)) {
+      writeFileSync(buildPath, stdBuild + '\n');
+    } else {
+      throw new Fail('ui/build.mjs が標準テンプレートから変更されています。クラウドビルドは標準規約（ui/src/main.tsx・ui/src/<id>/main.tsx）でビルドするため、ui/build.mjs を標準構成へ戻してから migrate してください');
+    }
+  }
+  writeFileSync(join(dir, 'appbase.json'), JSON.stringify({ toolchain: DEFAULT_TOOLCHAIN }, null, 2) + '\n');
+  say(`オンラインソースビルド（toolchain: ${DEFAULT_TOOLCHAIN}）へ移行しました（appbase.json を作成）。`, '次回から appbase.mjs stage でソースをクラウドに保存してビルドします。');
+  if (!hasAppDoc) {
+    say('案内: docs/app.md がまだありません。AI に既存コードから下書きを作成してもらってから本番公開してください。');
+  }
+}
+
+async function pull(appArg, outArg, flags) {
+  if (!appArg || !/^[a-z][a-z0-9_]{0,62}$/.test(appArg) || !outArg) {
+    throw new Fail('使い方: appbase.mjs pull <アプリID> <展開先フォルダ> [--env prod|staging] [--version <番号>] [--no-install]');
+  }
+  const env = flags.env || 'prod';
+  if (!['prod', 'staging'].includes(env)) throw new Fail('--env は prod か staging を指定してください');
+  if (flags.version !== undefined && !/^[1-9][0-9]*$/.test(String(flags.version))) {
+    throw new Fail('--version は 1 以上の整数で指定してください');
+  }
+  const dir = resolve(outArg);
+  if (existsSync(dir)) throw new Fail(`${dir} はすでにあります`);
+  const site = currentSite(flags);
+  const token = tokenFor(site);
+  const query = new URLSearchParams({ env });
+  if (flags.version !== undefined) query.set('version', String(flags.version));
+  const { data } = await call(site, 'GET', `/apps/${appArg}/source?${query}`, undefined, { token });
+  if (!data || typeof data.url !== 'string' || !/^[0-9a-f]{64}$/.test(data.source_id || '') || !TOOLCHAIN_RE.test(data.toolchain || '')) {
+    throw new Fail('ソース取得の応答が正しくありません');
+  }
+  const tcDir = toolchainAssetDir(data.toolchain);
+  let res;
+  try {
+    res = await fetch(data.url, { method: 'GET', redirect: 'error' });
+  } catch (e) {
+    throw new Fail(`ソースのダウンロードに失敗しました（${e.cause?.code || e.message}）`);
+  }
+  if (!res.ok) throw new Fail(`ソースのダウンロードに失敗しました（HTTP ${res.status}）`);
+  const gz = Buffer.from(await res.arrayBuffer());
+  if (gz.length > MAX_BUNDLE) throw new Fail('ダウンロードしたソースが大きすぎます');
+  let plain;
+  try {
+    plain = gunzipSync(gz, { maxOutputLength: MAX_BUNDLE });
+  } catch {
+    throw new Fail('ダウンロードしたソースを展開できませんでした');
+  }
+  if (sha256(plain) !== data.source_id) {
+    throw new Fail('ダウンロードしたソースの SHA-256 が一致しません。中止しました');
+  }
+  let archive;
+  try { archive = JSON.parse(plain.toString('utf8')); } catch { throw new Fail('ソースアーカイブの JSON が壊れています'); }
+  if (![1, 2].includes(archive.format) || archive.toolchain !== data.toolchain) {
+    throw new Fail('ソースアーカイブの形式またはツールチェーンがこのプラグインと一致しません。プラグインを更新してからやり直してください');
+  }
+  const docsEntries = archive.docs === undefined ? [] : (
+    archive.docs && typeof archive.docs === 'object' && !Array.isArray(archive.docs)
+      ? Object.entries(archive.docs)
+      : null
+  );
+  if (docsEntries === null) throw new Fail('ソースアーカイブの docs 形式が不正です');
+  if (archive.format === 1 && docsEntries.length > 0) {
+    throw new Fail('ソースアーカイブの形式とドキュメント内容が一致しません（format=1 に docs が含まれています）');
+  }
+  if (archive.format === 2 && docsEntries.length === 0) {
+    throw new Fail('ソースアーカイブの形式とドキュメント内容が一致しません（format=2 に docs がありません）');
+  }
+
+  const assets = join(SKILL, 'assets');
+  mkdirSync(dirname(dir), { recursive: true });
+  const tmp = mkdtempSync(join(dirname(dir), `.${appArg}.pull-`));
+  const writeSafe = (base, rel, content) => {
+    if (!isSafeRelPath(rel)) throw new Fail(`アーカイブに不正なパスがあります: ${rel}`);
+    const dest = resolve(base, rel);
+    if (!dest.startsWith(resolve(base) + sep)) throw new Fail(`アーカイブに不正なパスがあります: ${rel}`);
+    mkdirSync(dirname(dest), { recursive: true });
+    writeFileSync(dest, content);
+  };
+  try {
+    for (const [rel, text] of Object.entries(archive.spec || {})) {
+      const content = rel.startsWith('templates/assets/') ? Buffer.from(text, 'base64') : text;
+      writeSafe(join(tmp, 'spec'), rel, content);
+    }
+    for (const [rel, text] of Object.entries(archive.ui_src || {})) {
+      writeSafe(join(tmp, 'ui', 'src'), rel, text);
+    }
+    for (const [rel, b64] of Object.entries(archive.ui_public || {})) {
+      writeSafe(join(tmp, 'ui', 'public'), rel, Buffer.from(b64, 'base64'));
+    }
+    for (const [rel, text] of Object.entries(archive.server || {})) {
+      writeSafe(join(tmp, 'server'), rel, text);
+    }
+    const seenDocLower = new Set();
+    for (const [rel, text] of docsEntries) {
+      if (typeof text !== 'string' || text.includes('\0') || !rel.endsWith('.md') || rel.length > MAX_DOC_PATH_LEN) {
+        throw new Fail(`アーカイブに不正なドキュメントがあります: ${rel}`);
+      }
+      const lower = rel.toLowerCase();
+      if (seenDocLower.has(lower)) throw new Fail(`アーカイブに重複するドキュメントパスがあります: ${rel}`);
+      seenDocLower.add(lower);
+      writeSafe(join(tmp, 'docs'), rel, text);
+    }
+    cpSync(join(tcDir, 'ui'), join(tmp, 'ui'), { recursive: true });
+    cpSync(join(tcDir, 'sdk'), join(tmp, 'ui', 'vendor', 'appbase-sdk'), { recursive: true });
+    writeFileSync(join(tmp, 'appbase.json'), JSON.stringify({ toolchain: data.toolchain }, null, 2) + '\n');
+    const reference = readFileSync(join(assets, 'spec-README.md'), 'utf8');
+    cpSync(join(assets, 'spec-reference'), join(tmp, 'reference'), { recursive: true });
+    const appName = readAppName(archive.spec?.['app.yaml'] || '', appArg);
+    const tplAgents = readFileSync(join(assets, 'template', 'AGENTS.md'), 'utf8')
+      .replace(
+        'run `cd ui && npm run check` (validates spec/, type-checks and builds\n  the UI)',
+        'run the AppBase skill\'s `appbase.mjs check .` (the cloud validates spec/, type-checks\n  and builds the UI)',
+      )
+      .replace(/__(APP_ID|APP_NAME|SDK_DIR|SPEC_REFERENCE)__/g, (_, key) => ({
+        APP_ID: appArg,
+        APP_NAME: appName,
+        SDK_DIR: 'vendor/appbase-sdk',
+        SPEC_REFERENCE: reference,
+      })[key]);
+    writeFileSync(join(tmp, 'AGENTS.md'), tplAgents);
+    if (existsSync(join(assets, 'template', 'CLAUDE.md'))) {
+      cpSync(join(assets, 'template', 'CLAUDE.md'), join(tmp, 'CLAUDE.md'));
+    }
+    if (existsSync(join(assets, 'template', '.gitignore'))) {
+      cpSync(join(assets, 'template', '.gitignore'), join(tmp, '.gitignore'));
+    }
+    if (!flags['no-install']) npm(join(tmp, 'ui'), ['install', '--no-audit', '--no-fund']);
+    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: tmp });
+    execFileSync('git', ['add', '-A'], { cwd: tmp });
+    let identity = [];
+    try { execFileSync('git', ['config', 'user.email'], { cwd: tmp, stdio: 'ignore' }); } catch { identity = ['-c', 'user.name=AppBase', '-c', 'user.email=appbase@localhost']; }
+    execFileSync('git', [...identity, 'commit', '-q', '--no-verify', '-m', `Pull ${appArg} (${env} v${data.version})`], { cwd: tmp });
+    renameSync(tmp, dir);
+  } catch (e) {
+    rmSync(tmp, { recursive: true, force: true });
+    throw e;
+  }
+  say(`取得しました: ${dir}（${appArg} ${env === 'prod' ? '本番' : 'ステージング'} バージョン ${data.version}、toolchain: ${data.toolchain}）`);
 }
 
 async function stage(dirArg, flags) {
-  appDir(dirArg);
+  const dir = appDir(dirArg);
+  const cfg = readAppBaseConfig(dir);
   const site = currentSite(flags);
   const token = tokenFor(site);
-  if (!flags['no-build']) npm(join(appDir(dirArg), 'ui'), ['run', 'check']);
-  const dir = appDir(dirArg, { dist: true });
-  const app = appId(dir);
-  const bytes = Buffer.from(JSON.stringify({ spec: specSources(dir), files: distFiles(dir) }));
+  const notes = flags.notes || undefined;
+
+  if (cfg) {
+    assertRealSourceDirs(dir);
+    const app = appId(dir);
+    requireIcon(dir, { dist: false });
+    if (!flags['no-typecheck'] && !flags['no-build']) npm(join(dir, 'ui'), ['run', 'typecheck']);
+    const payload = collectSourceUpload(dir, cfg.toolchain);
+    const bytes = Buffer.from(JSON.stringify(payload));
+    if (bytes.length > MAX_BUNDLE) throw new Fail('ソースアップロードが大きすぎます（16 MiB まで）');
+    const digest = sha256(bytes);
+    const { data: upload } = await call(site, 'POST', '/uploads', { app, size: bytes.length, sha256: digest }, { token });
+    const headers = { ...upload.headers };
+    delete headers['content-length'];
+    let put;
+    try {
+      put = await fetch(upload.url, { method: upload.method || 'PUT', headers, body: bytes, redirect: 'error' });
+    } catch (e) {
+      throw new Fail(`アップロードに失敗しました（${e.cause?.code || e.message}）`);
+    }
+    if (!put.ok) throw new Fail(`アップロードに失敗しました（HTTP ${put.status}）。もう一度 stage してください`);
+    let built;
+    try {
+      ({ data: built } = await call(site, 'POST', `/apps/${app}/builds`, { upload_id: upload.upload_id }, { token }));
+    } catch (e) {
+      if (unknown(e)) {
+        throw new Fail(`クラウドビルドの結果がわかりませんでした（${e.message}）。公開中の環境は変わっていないため、もう一度 stage を実行してください`);
+      }
+      throw e;
+    }
+    for (const w of built.warnings || []) say(`注意: ${formatWarning(w)}`);
+    printDocCheck(built.doc_check);
+    try {
+      const { data } = await call(site, 'POST', `/apps/${app}/stage`, { candidate_id: built.candidate_id, notes }, { token });
+      published(data);
+    } catch (e) {
+      if (!unknown(e)) throw e;
+      await afterUnknown(site, token, app, e, 'stage');
+    }
+    return;
+  }
+
+  // Legacy path (workspace without appbase.json): build locally and upload {spec, files, jobs, packages}.
+  if (!flags['no-build']) npm(join(dir, 'ui'), ['run', 'check']);
+  const builtDir = appDir(dirArg, { dist: true });
+  const app = appId(builtDir);
+  requireIcon(builtDir, { dist: true });
+  const jobInputs = [];
+  const jobs = bundleJobs(builtDir, jobInputs);
+  const source = { spec: specSources(builtDir), files: distFiles(builtDir) };
+  if (Object.keys(jobs).length) source.jobs = jobs;
+  source.packages = buildPackages(builtDir, jobInputs);
+  const bytes = Buffer.from(JSON.stringify(source));
   if (bytes.length > MAX_BUNDLE) throw new Fail('ビルドが大きすぎます（16 MiB まで）');
   const digest = sha256(bytes);
   const { data: upload } = await call(site, 'POST', '/uploads', { app, size: bytes.length, sha256: digest }, { token });
@@ -321,10 +1384,10 @@ async function stage(dirArg, flags) {
     throw new Fail(`アップロードに失敗しました（${e.cause?.code || e.message}）`);
   }
   if (!put.ok) throw new Fail(`アップロードに失敗しました（HTTP ${put.status}）。もう一度 stage してください`);
-  const notes = flags.notes || undefined;
   try {
     const { data } = await call(site, 'POST', `/apps/${app}/stage`, { upload_id: upload.upload_id, notes }, { token });
     published(data);
+    say('案内: このフォルダはまだ旧形式（ビルド済みアップロード）です。オンラインソース管理へ移行するには appbase.mjs migrate <アプリのフォルダ> を実行してください。');
   } catch (e) {
     if (!unknown(e)) throw e;
     await afterUnknown(site, token, app, e, 'stage');
@@ -334,7 +1397,8 @@ async function stage(dirArg, flags) {
 function published(data) {
   say(`公開しました: ${data.app} ${data.env === 'prod' ? '本番' : 'ステージング'} 版 ${data.version}`);
   if (data.urls) say(`  ステージング: ${data.urls.staging}`, `  本番: ${data.urls.prod}`, `  管理画面: ${data.urls.console}`);
-  for (const w of data.warnings || []) say(`注意: ${typeof w === 'string' ? w : JSON.stringify(w)}`);
+  for (const w of data.warnings || []) say(`注意: ${formatWarning(w)}`);
+  for (const a of data.advisories || []) say(`脆弱性の注意: ${a}`);
 }
 
 // The answer was lost (time limit or network): look before doing anything again.
@@ -356,14 +1420,46 @@ function report(data) {
   const env = data.environments || {};
   for (const name of ['staging', 'prod']) {
     const e = env[name];
-    say(`${name === 'prod' ? '本番' : 'ステージング'}: ${e ? `版 ${e.version}（${e.state === 'active' ? '公開中' : '公開作業中'}）` : '未公開'}`);
+    const gen = e?.generation ? `、世代 ${e.generation}` : '';
+    say(`${name === 'prod' ? '本番' : 'ステージング'}: ${e ? `版 ${e.version}（${e.state === 'active' ? '公開中' : '公開作業中'}${gen}）` : '未公開'}`);
+  }
+  if (data.doc_summary) {
+    const ds = data.doc_summary;
+    if (ds.source_available === false) {
+      say('ドキュメント確認（ステージング）: 旧形式ビルド（本番昇格時のドキュメント検査は対象外）');
+    } else {
+      const floorText = ds.passes_prod_floor ? '合格' : '未達（本番昇格前に docs/app.md を記入してください）';
+      say(`ドキュメント確認（ステージング世代 ${ds.staging_generation || '-'}）: ${floorText}`);
+      if (ds.overview_excerpt) say(`  概要抜粋: ${ds.overview_excerpt}`);
+      for (const w of ds.warnings || []) say(`  ドキュメントの注意: ${formatWarning(w)}`);
+      if (env.staging?.generation) {
+        say(`本番昇格の指定例: appbase.mjs promote ${data.app} --confirm-production --expected-generation ${env.staging.generation}`);
+      }
+    }
   }
   for (const op of data.unfinished_operations || []) say(`止まっている操作: ${op.operation}（${op.env} の ${op.action}、版 ${op.version}）`);
   if (data.urls) say(`ステージング: ${data.urls.staging}`, `本番: ${data.urls.prod}`);
 }
 
 // No answer, or a gateway's: the request may or may not have been carried out.
-const unknown = (e) => !e.status || e.status === 502 || e.status === 503 || e.status === 504;
+// A refusal with its own code was decided before anything started (advisories_unavailable: the
+// packages could not be checked, nothing was published): only an answer without one is unknown.
+const unknown = (e) => (!e.status || e.status === 502 || e.status === 503 || e.status === 504) && !['advisories_unavailable', 'sources_not_available', 'source_docs_not_available'].includes(e.code);
+
+function promoteDocHelp(e) {
+  if (e?.code === 'doc_required') {
+    for (const m of e.details?.missing || []) console.error(`  - ${m}`);
+    console.error('appbase: AI に既存コードや仕様から docs/app.md の下書き・補完を作成してもらい、check → stage → status で確認してから promote をやり直してください');
+    return;
+  }
+  if (e?.code === 'generation_required') {
+    console.error('appbase: appbase.mjs status <アプリID> で確認したステージング世代を --expected-generation <世代> に指定して実行してください');
+    return;
+  }
+  if (e?.code === 'staging_changed') {
+    console.error('appbase: 確認後にステージングが更新されています。appbase.mjs status <アプリID> で確認し直してから、新しい世代で promote を実行してください');
+  }
+}
 
 async function production(kind, target, flags) {
   if (!target) throw new Fail(`使い方: appbase.mjs ${kind} <${kind === 'promote' || kind === 'rollback' ? 'アプリID' : '操作ID'}>`);
@@ -372,11 +1468,20 @@ async function production(kind, target, flags) {
   const confirm = Boolean(flags['confirm-production']);
   // Before anything is sent: production needs the requester's explicit go-ahead.
   if (kind === 'promote' && !confirm) throw new Fail('本番に出す操作です。利用者に確かめてから --confirm-production を付けてください');
+  if (kind === 'promote' && flags['expected-generation'] !== undefined) {
+    if (typeof flags['expected-generation'] !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(flags['expected-generation'])) {
+      throw new Fail('--expected-generation は英数字・_・- の 1〜128 文字で指定してください');
+    }
+  }
   if (kind === 'rollback' && !['staging', 'prod'].includes(flags.env)) throw new Fail('--env staging か --env prod を指定してください');
   if (kind === 'rollback' && flags.env === 'prod' && !confirm) throw new Fail('本番を戻す操作です。利用者に確かめてから --confirm-production を付けてください');
   const app = kind === 'promote' || kind === 'rollback' ? target : flags.app;
   const path = kind === 'promote' || kind === 'rollback' ? `/apps/${target}/${kind}` : `/operations/${target}/${kind}`;
-  const body = kind === 'rollback' ? { env: flags.env, confirm_production: confirm } : { confirm_production: kind === 'promote' ? true : confirm };
+  const body = kind === 'rollback'
+    ? { env: flags.env, confirm_production: confirm }
+    : kind === 'promote'
+      ? { confirm_production: true, ...(flags['expected-generation'] !== undefined ? { expected_staging_generation: flags['expected-generation'] } : {}) }
+      : { confirm_production: confirm };
   let data;
   try {
     ({ data } = await call(site, 'POST', path, body, { token }));
@@ -388,6 +1493,50 @@ async function production(kind, target, flags) {
   if (kind === 'promote' || kind === 'rollback') return published(data);
   if (kind === 'cancel') say(`取り消しました。${data.app} の ${data.env} は前の版で動いています。`);
   else published(data);
+}
+
+async function listApps(flags) {
+  const site = currentSite(flags);
+  const token = tokenFor(site);
+  const prefix = flags.prefix || '';
+  if (!/^[a-z0-9_]{0,40}$/.test(prefix)) throw new Fail('--prefix はアプリIDの先頭40文字以内で指定してください');
+  let cursor = flags.after;
+  if (cursor && (typeof cursor !== 'string' || cursor.length > 2048 || !/^[A-Za-z0-9_-]+$/.test(cursor))) throw new Fail('--after が正しくありません');
+  let catalog;
+  let last = '';
+  let count = 0;
+  for (let page = 0; page < 5000; page++) {
+    const query = new URLSearchParams({ page: '1' });
+    if (prefix) query.set('prefix', prefix);
+    if (cursor) query.set('cursor', cursor);
+    const { data } = await call(site, 'GET', `/apps?${query}`, undefined, { token });
+    if (!Array.isArray(data?.apps) || data.apps.length > 20) throw new Fail('一覧の応答が正しくありません。全件取得は完了していません');
+    // An older server has at most 20 registrations. Filter/sort that one bounded page locally.
+    const legacy = data.catalog_id == null || data.catalog_id === 'legacy';
+    if (legacy && cursor) throw new Fail('登録の版が変わりました。先頭から一覧を取得してください');
+    const revision = data.catalog_id || 'legacy';
+    if (catalog !== undefined && catalog !== revision) throw new Fail('登録の版が変わりました。ここまでの一覧は全件取得済みではありません');
+    catalog = revision;
+    const apps = legacy ? data.apps.filter((a) => a.app?.startsWith(prefix)).sort((a, b) => a.app < b.app ? -1 : a.app > b.app ? 1 : 0) : data.apps;
+    for (const app of apps) {
+      if (typeof app.app !== 'string' || !/^[a-z][a-z0-9_]{0,39}$/.test(app.app) || !app.app.startsWith(prefix) || app.app <= last) throw new Fail('一覧の順序・検索範囲・重複が正しくありません。全件取得は完了していません');
+      last = app.app;
+      if (++count > 100000) throw new Fail('一覧が登録上限を超えています');
+      say(`${app.app}: ${app.owner === 'you' ? 'あなたのアプリ' : '未使用（最初に公開した人がアプリオーナーになります）'}`);
+    }
+    const next = data.next_cursor;
+    if (next == null) {
+      if (!count) say(prefix ? '条件に一致する使えるアプリIDはありません。' : '使えるアプリ ID はありません。運用者にアプリ ID の登録を依頼してください。');
+      return;
+    }
+    if (legacy || !apps.length || typeof next !== 'string' || next.length > 2048 || !/^[A-Za-z0-9_-]+$/.test(next) || next === cursor) throw new Fail('一覧の継続情報が正しくありません。全件取得は完了していません');
+    if (!flags.all) {
+      say(`続き: appbase.mjs apps --after ${next}${prefix ? ` --prefix ${prefix}` : ''}`);
+      return;
+    }
+    cursor = next;
+  }
+  throw new Fail('一覧のページ数が上限を超えました。全件取得は完了していません');
 }
 
 async function main() {
@@ -404,19 +1553,27 @@ async function main() {
       return say(`${data.name ?? data.user}（${data.user}）、会社: ${data.tenant}、サービス: ${data.service}、ログインの期限: ${data.expires_at}`);
     }
     case 'apps': {
-      const site = currentSite(flags);
-      const { data } = await call(site, 'GET', '/apps', undefined, { token: tokenFor(site) });
-      if (!data.apps.length) return say('使えるアプリ ID はありません。運用者にアプリ ID の登録を依頼してください。');
-      for (const a of data.apps) say(`${a.app}: ${a.owner === 'you' ? 'あなたのアプリ' : '未使用（最初に公開した人がオーナーになります）'}`);
-      return;
+      return listApps(flags);
     }
     case 'status': {
       if (!args[0]) throw new Fail('使い方: appbase.mjs status <アプリID>');
       const site = currentSite(flags);
-      return report((await call(site, 'GET', `/apps/${args[0]}`, undefined, { token: tokenFor(site) })).data);
+      const token = tokenFor(site);
+      let data = (await call(site, 'GET', `/apps/${args[0]}`, undefined, { token })).data;
+      if (data.environments?.staging?.generation && data.doc_summary?.staging_generation && data.environments.staging.generation !== data.doc_summary.staging_generation) {
+        data = (await call(site, 'GET', `/apps/${args[0]}`, undefined, { token })).data;
+        if (data.environments?.staging?.generation && data.doc_summary?.staging_generation && data.environments.staging.generation !== data.doc_summary.staging_generation) {
+          throw new Fail('ステージング世代とドキュメント確認対象の世代が一致しませんでした。もう一度 status を実行してください');
+        }
+      }
+      return report(data);
     }
     case 'new': return create(args[0], flags);
+    case 'migrate': return migrate(args[0]);
+    case 'pull': return pull(args[0], args[1], flags);
     case 'check': return check(args[0], flags);
+    case 'request': return request(args[0], flags);
+    case 'expose': return expose(args[0], flags);
     case 'stage': return stage(args[0], flags);
     case 'promote':
     case 'rollback':
@@ -424,12 +1581,19 @@ async function main() {
     case 'cancel':
       return production(command, args[0], flags);
     default:
-      say(readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 15).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
+      say(readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 21).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
       if (command && command !== 'help') process.exitCode = 2;
   }
 }
 
+const notice = updateNotice();
 main().catch((e) => {
   console.error(e instanceof Fail ? `appbase: ${e.message}` : `appbase: ${e.stack || e}`);
+  externalAccessHelp(e);
+  promoteDocHelp(e);
+  buildErrorHelp(e);
   process.exitCode = 1;
+}).finally(async () => {
+  const text = await notice;
+  if (text) console.error(text);
 });

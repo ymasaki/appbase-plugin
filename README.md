@@ -44,6 +44,11 @@ claude plugin update appbase@appbase
 
 （Claude Code の `/plugin` → Marketplaces → appbase → 「Enable auto-update」で自動更新にもできます。）
 
+新しいバージョンが出ると、AI が AppBase のコマンドを使ったときに（1 日 1 回まで）GitHub のこのリポジトリのバージョンと比べ、
+「新しいバージョンがあります」と更新のコマンドを知らせます。送るのはこのリポジトリの `plugin.json` を読む GET だけで、AppBase のログインの情報やアプリの情報は送りません。
+止めるときは環境変数 `APPBASE_NO_UPDATE_CHECK=1` を設定します。
+この確認は 0.11.0 から入っています。それより前のバージョンを使っている人は、最初の 1 回だけ、この節の更新コマンド（または自動更新）で 0.11.0 以降にしてください。
+
 Codex:
 
 ```sh
@@ -76,15 +81,15 @@ codex plugin remove appbase@appbase          # Codex
 | パス | 内容 |
 |---|---|
 | `skills/appbase/SKILL.md` | AI への手順（作る・検査・公開・戻す） |
-| `skills/appbase/references/` | API 仕様、初期セットアップ、アプリの書き方、公開、困ったとき |
+| `skills/appbase/references/` | API 仕様、初期セットアップ、アプリの書き方、アイコンの作り方、公開、困ったとき |
 | `skills/appbase/scripts/appbase.mjs` | 公開 API を呼ぶスクリプト（Node.js のみ、依存なし） |
-| `skills/appbase/assets/` | アプリのひな形、`@appbase/sdk` のソース、AppSpec の説明 |
+| `skills/appbase/assets/` | アプリのひな形、`@appbase/sdk` のソース、AppSpec の説明（中心の文書 `spec-README.md` と別の文書 `spec-reference/`） |
 | `.claude-plugin/`、`plugin.json`、`.agents/plugins/` | Claude Code と Codex のマニフェスト |
-| `LICENSE` | 利用条件 |
+| `LICENSE` | ライセンス（Apache License 2.0） |
 
 このリポジトリは AppBase 本体のリポジトリから組み立てたものです。変更は本体側で行います。
 
 ## ライセンス
 
-[AppBase Plugin License](LICENSE)。AppBase のサービスで動くアプリを作る・公開する目的に限り、無償で使用・改変でき、ひな形と SDK はそのアプリの一部として配布できます。
-AppBase のアプリを動かすサービスや競合するサービスを作るための利用、それ以外の再配布はできません。サービスの利用には別途サービスの条件が適用されます。
+[Apache License 2.0](LICENSE)。使用・改変・再配布ができます（条件は LICENSE のとおり）。
+「AppBase」の名前とロゴの使用は含みません（LICENSE の 6）。サービスの利用には、別途サービスの条件が適用されます。
