@@ -9,10 +9,10 @@ AppBase のテナント共通ナレッジベース（Markdown）を読み書き�
 
 ```sh
 # ブラウザ承認でログイン（URL が表示されるのでブラウザで承認）
-node "<skill>/scripts/appbase-kb.mjs" login https://www.<domain> [--scope read|write] [--label "<端末名>"]
+node "<skill>/scripts/appbase-kb.mjs" login <管理画面のURL> [--scope read|write] [--label "<端末名>"]
 
 # 発行済みトークンを直接保存する場合
-node "<skill>/scripts/appbase-kb.mjs" login https://www.<domain> --token <abk_...>
+node "<skill>/scripts/appbase-kb.mjs" login <管理画面のURL> --token <abk_...>
 ```
 
 ## 主なコマンド

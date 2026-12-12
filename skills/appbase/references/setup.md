@@ -12,7 +12,7 @@ AppBase は招待制。会社（テナント）ごとに運用者が用意した
 2. **会社の最高管理者から「組織への招待リンク」をもらう。** 管理画面の「組織」→「メンバーを招待」で作れる（7 日間・1 回だけ有効）。
 3. 招待リンクを開き、表示名を入れて「登録・ログインへ進む」。許可されたメールアドレスでアカウントを登録する。
    メールの確認コードと、認証アプリ（Google Authenticator など）による二段階認証の設定が必要。
-4. 登録が終わると、その会社の管理画面（`https://www.<domain>/`）に入れる。`<domain>` を控えておく。
+4. 登録が終わると、その会社の管理画面（`<管理画面のURL>/`）に入れる。`<domain>` を控えておく。
 
 ゲスト（社外の人）は管理画面に入れないため、公開もできない。メンバーとして招待してもらう。
 
@@ -22,7 +22,7 @@ AppBase は招待制。会社（テナント）ごとに運用者が用意した
 
 ```
 AppBase クラウドへのアプリ ID の登録をお願いします。
-- 会社: <管理画面のアドレス https://www.<domain>/>
+- 会社: <管理画面のアドレス <管理画面のURL>/>
 - アプリ ID: <英小文字で始まり、英小文字・数字・_ だけ。63 文字まで。www 不可。例: expense_request>
 - 何のアプリか: <1 行>
 ```
@@ -62,7 +62,7 @@ codex plugin add appbase@appbase
 Claude Code / Codex に「AppBase にログインして」と頼むと、AI が次を実行する。
 
 ```sh
-node "<skill>/scripts/appbase.mjs" login-start https://www.<domain>
+node "<skill>/scripts/appbase.mjs" login-start <管理画面のURL>
 node "<skill>/scripts/appbase.mjs" login-wait
 ```
 

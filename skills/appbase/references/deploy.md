@@ -18,7 +18,7 @@ node "<skill>/scripts/appbase.mjs" stage <アプリのフォルダ> --notes "最
 - **`stage` 時は必ず会話内容から変更内容を要約した `--notes` を付ける。**
 - アプリオーナーはアプリのすべての役割を持つので、そのままステージングを開いて試せる。
 - URL: ステージング `https://staging.<app-host>.<domain>/`、本番 `https://<app-host>.<domain>/`（`<app-host>` は ID の `_` を `-` にしたもの）。
-  アプリを開くには、まず管理画面 `https://www.<domain>/login` にログインし、ホームからアプリを開く。アプリのホストでパスワードは入力しない。
+  アプリを開くには、まず管理画面 `<管理画面のURL>/login` にログインし、ホームからアプリを開く。アプリのホストでパスワードは入力しない。
 - ほかの人に使わせるときは、管理画面のアプリの「共有」タブで、人と役割を決める（招待リンクも作れる）。
 
 ## 外部の接続の申請
@@ -173,7 +173,7 @@ node "<skill>/scripts/appbase.mjs" cancel <操作ID> --app <アプリID> [--conf
 
 ## 管理画面でできること
 
-`https://www.<domain>/` から: 仕様（`docs/app.md`・自動生成仕様・リリース履歴・取得コマンド）、データの閲覧・CSV/JSON 一括エクスポート・一括インポート・ステージングデータの初期化（`staging` のみ）、設定値（properties・運用メモ）、外部の接続（秘密の値・止める・公開停止からの再開・運用メモ）、定期実行（トリガー・ジョブ実行者と運用メモ）、共有と役割（画面ごとのメモ）、利用状況、端末のログインの一覧と取り消し、アクセストークンの発行と取り消し・つながっている AI のアプリの取り消し（「アカウント設定」）。テナントの管理者は組織ページで外部アクセスと外からの読み取り（AI のアプリの取り消しと停止を含む）を決める。
+`<管理画面のURL>/` から: 仕様（`docs/app.md`・自動生成仕様・リリース履歴・取得コマンド）、データの閲覧・CSV/JSON 一括エクスポート・一括インポート・ステージングデータの初期化（`staging` のみ）、設定値（properties・運用メモ）、外部の接続（秘密の値・止める・公開停止からの再開・運用メモ）、定期実行（トリガー・ジョブ実行者と運用メモ）、共有と役割（画面ごとのメモ）、利用状況、端末のログインの一覧と取り消し、アクセストークンの発行と取り消し・つながっている AI のアプリの取り消し（「アカウント設定」）。テナントの管理者は組織ページで外部アクセスと外からの読み取り（AI のアプリの取り消しと停止を含む）を決める。
 アプリの環境（staging / prod）ごとに別々に設定する。
 
 ## データの一括エクスポート・ステージングの初期化
@@ -181,7 +181,7 @@ node "<skill>/scripts/appbase.mjs" cancel <操作ID> --app <アプリID> [--conf
 公開 API からデータ一括エクスポートやステージング初期化を行うには、`--data` を付けてブラウザで権限を承認したトークンを使う（従来の公開用トークンでは 403 で拒否される）。
 
 ```sh
-node "<skill>/scripts/appbase.mjs" login-start https://www.<domain> --data
+node "<skill>/scripts/appbase.mjs" login-start <管理画面のURL> --data
 node "<skill>/scripts/appbase.mjs" login-wait
 node "<skill>/scripts/appbase.mjs" export <アプリID> --entity <エンティティID> --env staging --format csv --out ./export.csv
 node "<skill>/scripts/appbase.mjs" reset-staging <アプリID> --confirm <アプリID> --wait

@@ -2,8 +2,8 @@
 // AppBase skill: create an app from the template and publish it to an AppBase cloud through
 // the developer deploy API (references/api.md). Node.js 20+ only, no packages.
 //
-//   appbase.mjs login <https://www.<domain>> [--data]   approve this terminal in the browser (start + wait)
-//   appbase.mjs login-start <https://www.<domain>> [--data] / login-wait
+//   appbase.mjs login <管理画面のURL> [--data]   approve this terminal in the browser (start + wait)
+//   appbase.mjs login-start <管理画面のURL> [--data] / login-wait
 //   appbase.mjs logout | whoami | apps [--prefix <id>] [--after <cursor>] [--all] | status <app>
 //   appbase.mjs new <dir> --id <app_id> --name <表示名> [--no-install]
 //   appbase.mjs migrate <app_dir>               opt an existing workspace into cloud source builds (appbase.json)
@@ -26,7 +26,7 @@
 //   appbase.mjs resume|cancel <operation> [--app <app>] [--confirm-production]
 //
 // The token is kept in ~/.config/appbase/credentials.json (0600) and is never printed.
-// Options: --site <https://www.<domain>> (or APPBASE_SITE) picks the cloud; APPBASE_CONFIG_DIR
+// Options: --site <管理画面のURL> (or APPBASE_SITE) picks the cloud; APPBASE_CONFIG_DIR
 // moves the credentials directory.
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -150,13 +150,13 @@ function siteOrigin(value) {
   let url;
   try { url = new URL(value); } catch { throw new Fail(`サービスの URL が正しくありません: ${value}`); }
   const local = url.hostname === 'localhost' || url.hostname === '127.0.0.1' || url.hostname.endsWith('.localhost');
-  if (url.protocol !== 'https:' && !(local && process.env.APPBASE_ALLOW_HTTP === '1')) throw new Fail('サービスの URL は https:// で始まります（例: https://www.example.appbase.work）');
+  if (url.protocol !== 'https:' && !(local && process.env.APPBASE_ALLOW_HTTP === '1')) throw new Fail('サービスの URL は https:// で始まります（例: https://example.appbase.work）');
   return url.origin;
 }
 function currentSite(flags) {
   const creds = readJson(CREDENTIALS, { sites: {} });
   const site = flags.site || process.env.APPBASE_SITE || creds.default;
-  if (!site) throw new Fail('ログインしていません。先に appbase.mjs login https://www.<domain> を実行してください');
+  if (!site) throw new Fail('ログインしていません。先に appbase.mjs login <管理画面のURL> を実行してください');
   return siteOrigin(site);
 }
 function tokenFor(site) {
@@ -214,7 +214,7 @@ function loginStart(siteArg, flags = {}) {
 }
 async function loginWait({ timeoutSeconds = 600 } = {}) {
   const pending = readJson(PENDING, null);
-  if (!pending?.secret) throw new Fail('始めたログインがありません。appbase.mjs login-start https://www.<domain> を実行してください');
+  if (!pending?.secret) throw new Fail('始めたログインがありません。appbase.mjs login-start <管理画面のURL> を実行してください');
   const until = Date.now() + timeoutSeconds * 1000;
   while (Date.now() < until) {
     const { status, data } = await call(pending.site, 'POST', '/token', { secret: pending.secret }, { allow: [428] });

@@ -2,7 +2,7 @@
 // AppBase tenant-wide knowledge base CLI (#257, docs/design/knowledge-base/02.md §4.3).
 // Node.js 20+ only, no external packages.
 //
-//   appbase-kb.mjs login <https://www.<domain>> [--token <abk_...>] [--scope read|write] [--label <name>]
+//   appbase-kb.mjs login <管理画面のURL> [--token <abk_...>] [--scope read|write] [--label <name>]
 //   appbase-kb.mjs spaces                                           list readable spaces
 //   appbase-kb.mjs tree <space> [--prefix <p>] [--limit <n>]        list directory index
 //   appbase-kb.mjs search [--q <text>] [--space <s>] [--tag <t>]    search documents
@@ -65,7 +65,7 @@ function parseArgs(argv) {
 
 function loadCreds(siteOverride) {
   if (!existsSync(CREDS_PATH)) {
-    throw new Fail('ナレッジベースにログインしていません。`appbase-kb.mjs login https://www.<domain> --token <abk_...>` を実行してください。');
+    throw new Fail('ナレッジベースにログインしていません。`appbase-kb.mjs login <管理画面のURL> --token <abk_...>` を実行してください。');
   }
   const data = JSON.parse(readFileSync(CREDS_PATH, 'utf8'));
   const site = (siteOverride || process.env.APPBASE_SITE || data.default_site || '').replace(/\/+$/, '');
@@ -79,10 +79,10 @@ function loadCreds(siteOverride) {
 function siteOrigin(value) {
   let url;
   try { url = new URL(String(value || '').replace(/\/+$/, '')); } catch {
-    throw new Fail('サイト URL は https://www.<domain> の形式で指定してください。');
+    throw new Fail('サイト URL は <管理画面のURL> の形式で指定してください。');
   }
   if (url.pathname !== '/' && url.pathname !== '') {
-    throw new Fail('サイト URL はパスなしの https://www.<domain> 形式で指定してください。');
+    throw new Fail('サイト URL はパスなしの <管理画面のURL> 形式で指定してください。');
   }
   const local = url.hostname === 'localhost'
     || url.hostname === '127.0.0.1'

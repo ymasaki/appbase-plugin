@@ -19,13 +19,13 @@ AppBase のアプリは **宣言（AppSpec）＋ React の画面**（必要に�
 | `docs/app.md`（＋任意 `docs/*.md`） | アプリの目的・業務の流れ・制約・運用メモ（管理画面「仕様」タブと各タブメモに表示） |
 | `tests/*.yaml` | 守るべき振る舞い（境目・権限・状態の流れ）のテスト。1 ファイル 1 シナリオ。AI が書く |
 
-このスキルのフォルダ（この `SKILL.md` があるフォルダ）を `<skill>` と書く。コマンドはすべて次の形で呼ぶ:
+このスキルのフォルダ（この `SKILL.md` があるフォルダ）を `<skill>` と書く。会社の管理画面を開いているアドレス（例: `https://example.appbase.work`。会社によっては `https://www.<domain>` のこともある）を `<管理画面のURL>` と書く。コマンドはすべて次の形で呼ぶ:
 
 ```sh
 node "<skill>/scripts/appbase.mjs" <コマンド> ...
 ```
 
-公開はクラウドの公開 API（`https://www.<domain>/_deploy/v1/`、仕様は [api.md](references/api.md)）を通る。
+公開はクラウドの公開 API（`<管理画面のURL>/_deploy/v1/`、仕様は [api.md](references/api.md)）を通る。
 このスクリプトがその呼び出し役なので、API を直接呼ぶスクリプトを新しく書く必要はない（書く場合も api.md に従う）。
 
 ## 0. 最初に状態を確かめる
@@ -50,15 +50,15 @@ node "<skill>/scripts/appbase.mjs" apps            # 使えるアプリ ID
 トークンは利用者がブラウザで承認したときにだけ、この端末に発行される。**トークン・パスワード・鍵を利用者に聞かない。会話に貼ってもらわない。**
 
 ```sh
-node "<skill>/scripts/appbase.mjs" login-start https://www.<domain>            # 公開用トークン（承認用のアドレスと照合コードを表示する）
-node "<skill>/scripts/appbase.mjs" login-start https://www.<domain> --data     # データの一括エクスポート・ステージング初期化も使うとき
+node "<skill>/scripts/appbase.mjs" login-start <管理画面のURL>            # 公開用トークン（承認用のアドレスと照合コードを表示する）
+node "<skill>/scripts/appbase.mjs" login-start <管理画面のURL> --data     # データの一括エクスポート・ステージング初期化も使うとき
 node "<skill>/scripts/appbase.mjs" login-wait                                  # 承認されるまで待つ（最大 10 分）
 ```
 
 1. `login-start` が表示したアドレスと照合コードを、そのまま利用者に伝える。
    「このアドレスを開いて AppBase にログインし、照合コードが同じことを確かめて『承認する』を押してください」。
 2. 続けて `login-wait` を実行する（最大 10 分待つので、コマンドの時間制限を 11 分以上にするか、裏で実行して終わりを待つ）。
-3. `<domain>` がわからなければ利用者に聞く（会社ごとに違う。例: 管理画面のアドレスが `https://www.example.appbase.work` なら、それがそのまま入る）。
+3. `<管理画面のURL>` がわからなければ利用者に聞く（会社ごとに違う。ブラウザで管理画面を開いたときのアドレスの、パスより前をそのまま使う。例: `https://example.appbase.work`）。
 
 - 資格情報は `~/.config/appbase/credentials.json`（本人だけが読める権限）に保存される。**このファイルを読んだり表示したりしない。**
 - ログインは 7 日で切れる。端末を手放すときは `logout`。管理画面の「アカウント設定」→「端末のログイン」で一覧・取り消しができる。
@@ -192,7 +192,7 @@ node "<skill>/scripts/appbase.mjs" reset-staging <アプリID> --confirm <アプ
 ```
 ステージングに出しました（バージョン 3）。
   ステージング: https://staging.<app-host>.<domain>/
-  管理画面（データ・設定値・共有）: https://www.<domain>/login
+  管理画面（データ・設定値・共有）: <管理画面のURL>/login
 
 確かめて問題なければ「本番に出して」と言ってください。同じものを本番に出します。
 うまくいかなければ一つ前のバージョンに戻せます（データは戻りません）。

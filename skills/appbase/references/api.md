@@ -3,7 +3,7 @@
 AppBase のクラウドで、アプリを検査・ステージング・本番・戻すための API。`scripts/appbase.mjs` はこの API の呼び出し役。
 自分でスクリプトを書く場合もこの仕様に従う。
 
-- 基点: `https://www.<domain>/_deploy/v1`（`<domain>` は会社ごと。管理画面と同じホスト）
+- 基点: `<管理画面のURL>/_deploy/v1`（`<domain>` は会社ごと。管理画面と同じホスト）
 - 本文と応答は JSON（`Content-Type: application/json`）。本文は 64 KiB まで（成果物は S3 へ直接アップロードする）。
 - 認証: `Authorization: Bearer <token>`（`POST /token` を除く）。トークンはブラウザで承認した端末にだけ発行される。7 日で切れる。
 - **ブラウザからは呼べない**: `Origin` ヘッダーのある要求は 403。CORS もない。
@@ -20,7 +20,7 @@ AppBase のクラウドで、アプリを検査・ステージング・本番・
 | 503 | `advisories_unavailable`・`sources_not_available`・`source_docs_not_available` | 脆弱性のデータベースに照合できなかった、オンラインソースビルドが未有効、またはアプリ文書の保存準備が未完了。何も公開していない |
 | 410 | `expired`・`upload_expired`・`candidate_expired` | 承認・アップロード・ビルド候補（24 時間）の期限切れ |
 | 413 / 415 | `too_large` / `json_required` | 本文が大きすぎる / JSON でない |
-| 421 | なし | `www.<domain>` 以外のホスト |
+| 421 | なし | 管理画面のホスト以外 |
 | 428 | `pending` / `confirmation_required` | まだ承認されていない / 本番の確認（`confirm_production`）がない |
 | 429 | `too_many_terminals`・`too_many_uploads`・`too_many_candidates` | 有効な端末（20）・未使用のアップロード（10）・有効期限（24 時間）内のビルド候補（20）が多すぎる |
 | 504 | `build_timeout` / なし | クラウドビルドの時間切れ、または 29 秒で応答が打ち切られた（`stage` 等は**結果不明**のため `GET /apps/{app}` で確かめる） |
@@ -28,7 +28,7 @@ AppBase のクラウドで、アプリを検査・ステージング・本番・
 ## ログイン（端末の承認）
 
 1. 端末で 32 バイトの乱数 `secret` を作り、16 進の小文字 64 文字にする。`code = sha256(secret)`（16 進の小文字 64 文字）。
-2. 利用者に `https://www.<domain>/deploy-login?code=<code>`（データ操作を含める場合は `&scope=deploy_data`）を開いてもらう。画面には照合コード（`code` の先頭 8 文字を大文字にして `XXXX-XXXX`）と要求している範囲が出るので、端末にも同じものを表示して見比べてもらう。
+2. 利用者に `<管理画面のURL>/deploy-login?code=<code>`（データ操作を含める場合は `&scope=deploy_data`）を開いてもらう。画面には照合コード（`code` の先頭 8 文字を大文字にして `XXXX-XXXX`）と要求している範囲が出るので、端末にも同じものを表示して見比べてもらう。
    利用者がログインして「承認する」を押すと、10 分間有効な承認ができる。**`secret` は端末の外に出さない。**
 3. 端末は 3 秒ごとに `POST /token` を呼ぶ。
 
