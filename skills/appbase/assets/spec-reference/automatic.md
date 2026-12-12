@@ -77,10 +77,16 @@ effects:
   you need into a field of the record first.
 - `users` may also name the people of a set: a set ending in `.map(x, x.<user field>)`,
   only here: `users: ["data.member.filter(m, m.department == record.department && m.state == 'active').map(m, m.person)"]`
-  (everyone in the department, each once, empty values left out; at most 50 people). `users` takes
+  (everyone in the department, each once, empty values left out; at most 200 people). `users` takes
   no `all.<entity>` itself; an `all.` value read through a `let` or in `when` can change who is told.
-- At most 50 people per `notify` and 100 per command (a role with more refuses the command:
-  `通知の宛先が多すぎます（50人まで）`), 5 `notify` effects per command.
+- At most 200 people per expanded notification (one per target record when `each` is used) and
+  500 cumulative recipients across the whole operation including `on_enter` (at most 5 `notify`
+  effects per command; checked before filtering out recipients who cannot read the record, with
+  the same person counted once per notification). These bounds limit notification and mail-outbox
+  writes alongside their indexes and other writes in the same transaction; the transaction limits
+  in [Limits of indexes and reads](summaries.md#limits-of-indexes-and-reads) still apply, and daily
+  mail volume is bounded separately at 1,000/day. More refuses the whole command with 422
+  (`通知の宛先が多すぎます（200人まで）` or `1つの操作で通知できるのは500人までです`), saving nothing.
 - In the app: `client.notifications.list()` (SDK). A notification shows only while its
   reader can still read the record and its text reads nothing hidden now (a field that got
   `read` later hides old notifications that used it).
@@ -90,23 +96,35 @@ effects:
   person cannot read the record. At most 1000 mails a day per app environment. The local
   engine sends nothing: the console's mail log shows each message it would send.
 - For a due date (expiring in 30 days, a reminder 3 days before), run a command with
-  `notify` from a console trigger every day, with filters such as `end_on lte {{today+30}}`
-  and `notified_on eq null`, and set `notified_on` in the command (see [Running on a schedule](#running-on-a-schedule-triggers)).
+  `notify` from a trigger every day, with `where: "item.end_on <= addDays(today, 30) && item.notified_on == null"`,
+  and set `notified_on` in the command (see [Running on a schedule](#running-on-a-schedule-triggers)).
 
 ## Running on a schedule: triggers
 
-The console can also run a command on schedule (triggers), as a member chosen there
-(by a tenant administrator locally, by the app owner in the cloud) and with that member's permissions; the app does nothing to support it. A trigger
-runs its command once on every record that matches the filters set in the console (the same
-fields and operators as lists), each run through the same checks as a click. A filter's value
-may be `{{today}}`, `{{today+N}}` or `{{today-N}}` (counted from the day it runs, Japan time)
-and `null` with `eq`/`ne` (empty or not), so a daily trigger picks what is due:
-`end_on lte {{today+30}}` and `notified_on eq null`. When more records match than one run
+```yaml
+# spec/app.yaml
+triggers:
+  - { id: remind_expiry, name: 満了30日前の通知, command: notify_expiry, every: { time: "09:00" },
+      where: "item.end_on <= addDays(today, 30) && item.notified_on == null" }
+```
+
+A trigger runs its command once on every record of the command's entity that `where` picks,
+on the schedule `every` (written as a [job](jobs.md)'s, Japan time). `where` is written as a
+group summary's (fixed comparisons of stored fields joined by `&&`, with `today`, `now` and
+functions of them, worked out when it runs; see [summaries](summaries.md)); `input`
+(optional) gives the command's input as fixed values. At most 10 triggers. Each run goes
+through the same checks as a click, as the app itself: it holds every role of the app, as the
+app owner does, but is no person. So a command whose `allow`, `requires` or effects read
+`user`, whose written entities have `rules` that read `user`, that puts the one running it into
+a `user` field, or that reads its entity only through `{user: ...}` rows cannot be a
+trigger's, nor one with `creates` or `via` (`appbase check` says which). The console pauses a
+trigger, runs it now and lists its runs. Triggers made in the console before, as a member
+chosen there, still run; the console writes one out as YAML. When more records match than one run
 takes (100 in the cloud, 500 locally), the run does nothing and is recorded as failed: narrow
-the filters. Keep the time condition in the command too (`from`, and `requires` such as
+`where`. Keep the time condition in the command too (`from`, and `requires` such as
 `record.due_on < today`), so a record that is not due yet is refused and left as it is: such a
 record counts as skipped, not failed. A record a rule or a lock stops still counts as
 failed (it may need someone to act): when a state makes the command pointless (the procedure
 was closed), say it in the command's `from` or `requires` too, so such records are skipped.
-The member a trigger runs as is told by the command's `notify` like anyone else (they did not
-act; the schedule did).
+A trigger is told nothing by the command's `notify` (it has no address); a member a console
+trigger runs as is told like anyone else (they did not act; the schedule did).

@@ -2,16 +2,18 @@
 // AppBase tenant-wide knowledge base CLI (#257, docs/design/knowledge-base/02.md §4.3).
 // Node.js 20+ only, no external packages.
 //
-//   appbase-kb.mjs login <https://www.<domain>> --token <abk_...>   save token to ~/.config/appbase/knowledge.json (0600)
+//   appbase-kb.mjs login <https://www.<domain>> [--token <abk_...>] [--scope read|write] [--label <name>]
 //   appbase-kb.mjs spaces                                           list readable spaces
 //   appbase-kb.mjs tree <space> [--prefix <p>] [--limit <n>]        list directory index
 //   appbase-kb.mjs search [--q <text>] [--space <s>] [--tag <t>]    search documents
 //   appbase-kb.mjs read <space/path> [--offset <n>] [--limit <n>]   read document (range API for >256 KiB)
 //   appbase-kb.mjs push <local-file> <space/path> [--message <m>] [--source <ref>]
 //   appbase-kb.mjs pull <space[/prefix]> <local-dir>
+//   appbase-kb.mjs upload-asset <image-file> <space>                upload PNG/JPEG/WebP (<= 2 MiB) and print Markdown link
 //
 // Credentials live in ~/.config/appbase/knowledge.json (mode 0600). Token is never printed.
-import { createHash } from 'node:crypto';
+import { isUtf8 } from 'node:buffer';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   chmodSync,
   existsSync,
@@ -22,15 +24,17 @@ import {
   renameSync,
   writeFileSync,
 } from 'node:fs';
-import { homedir } from 'node:os';
-import { dirname, join, parse, relative, resolve, sep } from 'node:path';
+import { homedir, hostname } from 'node:os';
+import { basename, dirname, extname, join, parse, relative, resolve, sep } from 'node:path';
 
 const API = '/knowledge-api/v1';
 const MAX_DOC_BYTES = 10 * 1024 * 1024;
+const MAX_ASSET_BYTES = 2 * 1024 * 1024;
 const INLINE_MAX = 48 * 1024;
 const MAX_JSON_BODY = 60 * 1024;
 const PULL_CHUNK = 512 * 1024;
 const STATE_FILE = '.appbase-kb.json';
+const IMAGE_MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp' };
 
 const CONFIG_DIR = process.env.APPBASE_CONFIG_DIR || join(homedir(), '.config', 'appbase');
 const CREDS_PATH = join(CONFIG_DIR, 'knowledge.json');
@@ -69,14 +73,29 @@ function loadCreds(siteOverride) {
   if (!site || !entry?.token) {
     throw new Fail(`サイト ${site || '(未指定)'} のトークンが見つかりません。`);
   }
-  return { site, token: entry.token };
+  return { site: siteOrigin(site), token: entry.token };
+}
+
+function siteOrigin(value) {
+  let url;
+  try { url = new URL(String(value || '').replace(/\/+$/, '')); } catch {
+    throw new Fail('サイト URL は https://www.<domain> の形式で指定してください。');
+  }
+  if (url.pathname !== '/' && url.pathname !== '') {
+    throw new Fail('サイト URL はパスなしの https://www.<domain> 形式で指定してください。');
+  }
+  const local = url.hostname === 'localhost'
+    || url.hostname === '127.0.0.1'
+    || url.hostname === '[::1]'
+    || url.hostname.endsWith('.localhost');
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && local)) {
+    throw new Fail('リモートサイトの URL は https:// で指定してください（ローカル開発のみ http:// を許可します）。');
+  }
+  return url.origin;
 }
 
 function saveCreds(site, token) {
-  const cleanSite = site.replace(/\/+$/, '');
-  if (!/^https?:\/\/[^/\s]+$/.test(cleanSite)) {
-    throw new Fail('サイト URL は https://www.<domain> の形式で指定してください。');
-  }
+  const cleanSite = siteOrigin(site);
   if (!token || !token.startsWith('abk_')) {
     throw new Fail('トークンは abk_ で始まるナレッジトークンを指定してください。');
   }
@@ -369,27 +388,21 @@ async function cmdPush(creds, pos, opts) {
     throw new Fail(`ファイルサイズが上限（10 MiB）を超えています: ${bytes.byteLength} bytes`);
   }
   // Validate UTF-8 and no NUL
-  let text;
-  try {
-    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-  } catch {
-    throw new Fail('UTF-8 として読めないファイルです。');
-  }
+  if (!isUtf8(bytes)) throw new Fail('UTF-8 として読めないファイルです。');
   if (bytes.includes(0)) throw new Fail('NUL バイトを含むファイルは保存できません。');
 
   const expectedDocId = tracked?.doc_id ?? null;
   const expectedRev = tracked?.rev ?? 0;
 
   let result;
-  const inlinePayload = {
-    content: text,
+  const inlinePayload = bytes.byteLength <= INLINE_MAX ? {
+    content: new TextDecoder().decode(bytes),
     expected_doc_id: expectedDocId,
     expected_rev: expectedRev,
     source_ref: opts.source || undefined,
     commit_message: opts.message || undefined,
-  };
-  const inlineSize = Buffer.byteLength(JSON.stringify(inlinePayload), 'utf8');
-  if (bytes.byteLength <= INLINE_MAX && inlineSize <= MAX_JSON_BODY) {
+  } : null;
+  if (inlinePayload && Buffer.byteLength(JSON.stringify(inlinePayload), 'utf8') <= MAX_JSON_BODY) {
     result = await reqJson(creds, 'PUT', `/docs/${encodeURIComponent(space)}/${encodeDocPath(docPath)}`, inlinePayload);
   } else {
     const sha = sha256(bytes);
@@ -544,17 +557,104 @@ async function cmdPull(creds, pos) {
   }
 }
 
+async function cmdLoginBrowser(siteRaw, opts) {
+  const cleanSite = siteOrigin(siteRaw);
+  const code = randomBytes(32).toString('hex');
+  const codeHash = sha256(Buffer.from(code, 'utf8'));
+  const label = String(opts.label || hostname() || 'cli').slice(0, 80);
+  const scope = opts.scope === 'write' ? 'write' : 'read';
+  const qs = new URLSearchParams({ code: codeHash, label, scope });
+  if (opts['space-prefix']) qs.set('space_prefix', String(opts['space-prefix']));
+  if (opts.days) qs.set('days', String(opts.days));
+  const approveUrl = `${cleanSite}/#/knowledge-login?${qs.toString()}`;
+  console.log('ブラウザで次の URL を開いて端末を承認してください:');
+  console.log(approveUrl);
+
+  const timeoutMs = Number(opts.timeout) > 0 ? Number(opts.timeout) * 1000 : 300_000;
+  const pollMs = Number(opts['poll-ms']) > 0 ? Number(opts['poll-ms']) : 2000;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const res = await fetch(`${cleanSite}${API}/login/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ code }),
+      redirect: 'error',
+    });
+    const text = await res.text();
+    let json = null;
+    try { json = text ? JSON.parse(text) : null; } catch {}
+    if (res.ok && json?.secret) {
+      saveCreds(cleanSite, json.secret);
+      console.log(`端末が承認されました。トークンを保存しました: ${CREDS_PATH}`);
+      return;
+    }
+    if (res.status !== 404) {
+      throw new Fail(`ログイン承認の交換に失敗しました（${res.status}）: ${json?.message || text}`);
+    }
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
+  throw new Fail('ブラウザでの承認が時間内に完了しませんでした。');
+}
+
+async function cmdUploadAsset(creds, pos) {
+  const [localFile, space] = pos;
+  if (!localFile || !space) throw new Fail('使い方: upload-asset <image-file> <space>');
+  const abs = resolve(localFile);
+  ensureNoSymlinksInAbsolutePath(abs);
+  const st = tryLstat(abs);
+  if (!st || !st.isFile()) throw new Fail(`画像ファイルが見つかりません: ${localFile}`);
+  if (!st.size || st.size > MAX_ASSET_BYTES) {
+    throw new Fail('添付画像は 1 バイト以上 2 MiB 以下にしてください。');
+  }
+  const ext = extname(abs).toLowerCase();
+  const contentType = IMAGE_MIME[ext];
+  if (!contentType) throw new Fail('添付画像は PNG / JPEG / WebP（.png / .jpg / .jpeg / .webp）のみ対応しています。');
+  const buf = readFileSync(abs);
+  if (!buf.byteLength || buf.byteLength > MAX_ASSET_BYTES) {
+    throw new Fail('添付画像は 1 バイト以上 2 MiB 以下にしてください。');
+  }
+  const digest = sha256(buf);
+  const reserved = await reqJson(creds, 'POST', '/assets/uploads', {
+    space_id: space,
+    content_type: contentType,
+    size_bytes: buf.byteLength,
+    content_sha256: digest,
+  });
+  const isLocalUpload = reserved.upload_url.startsWith('/');
+  const uploadUrl = isLocalUpload ? `${creds.site}${reserved.upload_url}` : reserved.upload_url;
+  const headers = { 'Content-Type': contentType, ...(reserved.upload_headers || {}) };
+  if (isLocalUpload) headers.Authorization = `Bearer ${creds.token}`;
+  const putRes = await fetch(uploadUrl, {
+    method: 'PUT',
+    headers,
+    body: buf,
+    redirect: 'error',
+  });
+  if (!putRes.ok) throw new Fail(`画像のアップロードに失敗しました（${putRes.status}）`);
+  const committed = await reqJson(creds, 'POST', '/assets/commit', {
+    space_id: space,
+    asset_id: reserved.asset_id,
+  });
+  const assetId = committed.asset?.asset_id || reserved.asset_id;
+  const alt = (basename(abs, ext) || 'image').replace(/[\[\]\r\n]/g, '_');
+  console.log(`![${alt}](kb-asset://${assetId})`);
+}
+
 async function main() {
   const { pos, opts } = parseArgs(process.argv.slice(2));
   const cmd = pos[0];
   const rest = pos.slice(1);
   if (!cmd || cmd === 'help' || opts.help) {
-    console.log('使い方: appbase-kb.mjs <login|spaces|tree|search|read|push|pull> ...');
+    console.log('使い方: appbase-kb.mjs <login|spaces|tree|search|read|push|pull|upload-asset> ...');
     return;
   }
   if (cmd === 'login') {
-    saveCreds(rest[0], opts.token);
-    console.log(`トークンを保存しました: ${CREDS_PATH}`);
+    if (opts.token) {
+      saveCreds(rest[0], opts.token);
+      console.log(`トークンを保存しました: ${CREDS_PATH}`);
+    } else {
+      await cmdLoginBrowser(rest[0], opts);
+    }
     return;
   }
   const creds = loadCreds(opts.site);
@@ -564,6 +664,7 @@ async function main() {
   else if (cmd === 'read') await cmdRead(creds, rest, opts);
   else if (cmd === 'push') await cmdPush(creds, rest, opts);
   else if (cmd === 'pull') await cmdPull(creds, rest);
+  else if (cmd === 'upload-asset') await cmdUploadAsset(creds, rest);
   else throw new Fail(`不明なコマンドです: ${cmd}`);
 }
 

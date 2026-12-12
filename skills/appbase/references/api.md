@@ -13,7 +13,7 @@ AppBase のクラウドで、アプリを検査・ステージング・本番・
 |---|---|---|
 | 400 | `invalid_request` | 本文や引数の形が違う |
 | 401 | `unauthorized` | トークンがない・期限切れ・取り消し済み |
-| 403 | `forbidden` | そのアプリのアプリオーナーでない、会社のメンバーでない、ブラウザからの要求 |
+| 403 | `forbidden`・`insufficient_scope` | そのアプリのアプリオーナーでない、会社のメンバーでない、ブラウザからの要求、またはデータ操作に必要な範囲（`scope=deploy_data`）がない |
 | 404 | `not_found`・`source_not_available` | アプリ ID がこのクラウドに登録されていない・まだ公開されていない・指定バージョンにオンラインソースが保存されていない |
 | 409 | `publication_failed`・`upload_used`・`upload_mismatch`・`external_access_required`・`not_published`・`vulnerable_packages`・`app_moving`・`staging_changed` | 公開の検査で拒否（互換・検査・競合）、アップロードの使い回し・内容の不一致、外部の接続が許されていない（下の「外部アクセスの申請」）、外からの読み取りを申請した環境で動いているバージョンがない、既知の脆弱性がある依存パッケージ（下の「依存パッケージの脆弱性」）、アプリ移動中、確認後にステージングの世代が変わった |
 | 422 | `invalid`・`packages_required`・`invalid_source`・`build_error`・`unsupported_toolchain`・`size_limit_exceeded`・`doc_required`・`generation_required`・`SECRET_TOKEN`・`PRIVATE_KEY`・`SECRET_FILE`・`INVALID_DOC_PATH`・`DOC_LIMIT`・`DOC_ENCODING`・`DOC_JSON_LIMIT` | 外からの読み取りの申請が spec と合わない（`details` に理由）、成果物に依存パッケージの一覧（`packages`）がない、ソース構成やクラウドビルドのエラー（`details` に理由・位置）、本番昇格時のドキュメント基準未達・世代未指定、ドキュメントの秘密情報やパス・サイズ・文字形式の不正 |
@@ -28,13 +28,13 @@ AppBase のクラウドで、アプリを検査・ステージング・本番・
 ## ログイン（端末の承認）
 
 1. 端末で 32 バイトの乱数 `secret` を作り、16 進の小文字 64 文字にする。`code = sha256(secret)`（16 進の小文字 64 文字）。
-2. 利用者に `https://www.<domain>/deploy-login?code=<code>` を開いてもらう。画面には照合コード（`code` の先頭 8 文字を大文字にして `XXXX-XXXX`）が出るので、端末にも同じものを表示して見比べてもらう。
+2. 利用者に `https://www.<domain>/deploy-login?code=<code>`（データ操作を含める場合は `&scope=deploy_data`）を開いてもらう。画面には照合コード（`code` の先頭 8 文字を大文字にして `XXXX-XXXX`）と要求している範囲が出るので、端末にも同じものを表示して見比べてもらう。
    利用者がログインして「承認する」を押すと、10 分間有効な承認ができる。**`secret` は端末の外に出さない。**
 3. 端末は 3 秒ごとに `POST /token` を呼ぶ。
 
 ```
 POST /token        {"secret": "<64 hex>"}
-→ 200 {"token": "...", "expires_at": "2026-11-12T00:00:00.000Z", "user": "...", "tenant": "..."}
+→ 200 {"token": "...", "expires_at": "2026-11-12T00:00:00.000Z", "user": "...", "tenant": "...", "scope"?: "deploy_data"}
 → 428 {"error": {"code": "pending"}}       まだ承認されていない（待って再試行）
 → 410 {"error": {"code": "expired"}}       承認から 10 分を過ぎた（やり直す）
 ```
@@ -43,7 +43,7 @@ POST /token        {"secret": "<64 hex>"}
 
 ```
 DELETE /token      このトークンを取り消す（ログアウト）→ 204
-GET /me            → {"user", "name", "tenant", "service", "expires_at"}
+GET /me            → {"user", "name", "tenant", "service", "expires_at", "scope"?: "deploy_data"}
 ```
 
 ## アプリと状態
@@ -66,19 +66,23 @@ GET /apps
 GET /apps/{app}    （アプリオーナーだけ）
 → {"app", "environments": {"staging": {"state": "active" | "maintenance", "version", "build", "generation", "deployed_at", "operation"}, "prod": {...}},
    "doc_summary": {"staging_generation", "source_available", "passes_prod_floor", "has_template_marker", "has_overview_content", "overview_excerpt", "warnings"} | null,
+   "tests": {"engine_commit", "staging": {"source_id", "has_tests", "state": "none" | "running" | "pending" | "done" | "unavailable", "result": "passed" | "failed" | "unknown" | null,
+             "engine_commit", "ran_at", "passed", "failed", "unknown", "report": {<下のテストの結果>} | null} | null,
+             "prod_has_tests", "promote": {"allowed", "code": null | "tests_failed" | "tests_pending" | "tests_unknown" | "tests_removed", "message"}},
    "unfinished_operations": [{"operation", "env", "action", "version"}],
    "history": [{"env", "version", "build", "at", "notes"}],
    "urls": {"staging", "prod", "console"}}
 ```
 
-`state: maintenance` と `unfinished_operations` は、公開が途中で止まっていることを表す（下の「止まった公開」）。`doc_summary` は現在のステージング世代に対応するドキュメント状態（レガシービルドは `source_available: false`）。
+`state: maintenance` と `unfinished_operations` は、公開が途中で止まっていることを表す（下の「止まった公開」）。`doc_summary` は現在のステージング世代に対応するドキュメント状態（レガシービルドは `source_available: false`）。`tests` はステージングのソースのテストの結果（テストの数は `tests/` のファイル数）と、テストの条件で本番に出せるか。
 
 ## 検査
 
 ```
 POST /check        {"spec": {"app.yaml": "<本文>", "entities/expense.yaml": "<本文>", "commands/submit.yaml": "<本文>"},
                     "docs": {"app.md": "<Markdown（任意）>"},
-                    "property_keys": ["<キー名（任意）>"]}
+                    "property_keys": ["<キー名（任意）>"],
+                    "tests": {"<tests/ のファイル名>.yaml": "<本文（任意）>"}}
 → 200 {"ok": true | false, "app": "expense", "errors": ["..."], "warnings": [...],
         "doc_check": {"doc_count", "docs_sha256", "overview_excerpt", "floor": {...}, "warnings": [...], "hints": {...}},
         "rights": {"roles": [...], "findings": [{"level": "error" | "check", "text": "..."}]}, "rights_text": "..."}
@@ -86,22 +90,33 @@ POST /check        {"spec": {"app.yaml": "<本文>", "entities/expense.yaml": "<
 
 `rights` は spec を読めたときだけ付く。役割ごとの見られる・作れる・変えられる範囲と、`findings`（`error`: このままでは働かない宣言、`check`: ほかの人の行まで開いている）。`findings` は `ok` を変えない。`doc_check` は送信ペイロードのみで評価され（秘密情報・サイズ上限超過時は `ok: false` かつ `errors` に追加）、稼働中の前世代との比較（`DOC_POSSIBLY_STALE`）は行わない。
 
+`tests` を送ると、同じエンジンで短い時間だけ流して `"tests"` を返す（保存しない）: `{"state": "done", "engine_commit", "passed", "failed", "unknown", "report": {"format", "today", "ran_at", "files": [{"file", "result", "passed", "failed", "unknown"}], "failures": [{"file", "step", "check", "field", "expected_status", "actual_status"}], "unknown": [{"file", "step", "why"}]}}`、流せなければ `{"state": "not_run", "reason": "timeout" | "unavailable" | "too_large", "message"}`、受け付けられなければ `{"state": "invalid", "code", "message"}`（`errors` にも入る）。結果に応答の値・本文・文言は含まれない。
+
 `spec` のキーは `spec/` の中のパス（`app.yaml`、`entities/<名前>.yaml`、`commands/<名前>.yaml`。`.yml` も可）。
 帳票がある場合は `templates/` の YAML と Typst ファイル、`templates/assets/` の画像・PDF を含める。YAML と Typst は文字列、画像・PDF は base64 で送る。何も保存しない。
-`appbase.mjs check` は JSON 本文が 60 KiB を超える場合、`docs`/`property_keys` を省いた spec のみの検査に切り替え、spec 単体でも超える場合は公開時の検査に回す。
+`appbase.mjs check` は JSON 本文が 60 KiB を超える場合、まず `tests` を省き（テストは `stage` のクラウドビルドの後に流れる）、それでも超えるなら `docs`/`property_keys` を省いた spec のみの検査に切り替え、spec 単体でも超える場合は公開時の検査に回す。
 
 ## 公開（ステージング）
 
 ### オンラインソースビルド（`appbase.json` がある標準アプリ）
 
-1. ソース一式を作る: `{"format": 1 | 2, "toolchain": "v1", "spec": {<上と同じ>}, "ui_src": {"main.tsx": "<UTF-8>", ...}, "ui_public": {"index.html": "<base64>", ...}, "server": {"jobs/<id>.ts": "<UTF-8>", ...}, "docs": {"app.md": "<UTF-8>", ...}}` の JSON（UTF-8、`server` はジョブがあるとき、`docs` は非空のときのみ付け `format: 2`、空のときは省略し `format: 1`）。
+1. ソース一式を作る: `{"format": 1 | 2 | 3, "toolchain": "v1", "spec": {<上と同じ>}, "ui_src": {"main.tsx": "<UTF-8>", ...}, "ui_public": {"index.html": "<base64>", ...}, "server": {"jobs/<id>.ts": "<UTF-8>", ...}, "docs": {"app.md": "<UTF-8>", ...}}` の JSON（UTF-8、`server` はジョブがあるとき、`docs` は非空のときのみ付け `format: 2`、空のときは省略し `format: 1`。`"tests": {"<名前>.yaml": "<UTF-8>", ...}` は `tests/` 直下の `*.yaml`（`_`・`.` で始まる名前を除く）があるときだけ付け、そのときは `format: 3`）。
+   `tests` は 200 ファイル・合計 1 MiB まで。秘密トークンは不可。
    ソースファイルは 1 ファイル 512 KiB、合計 2 MiB、500 ファイルまで。`docs` は小文字 `.md` のみで最大 20 ファイル・1 ファイル 32 KiB・合計 128 KiB まで。隠しファイルや `node_modules`、秘密トークンは不可。
 2. `POST /uploads` で署名付き URL を取得し、ソース JSON を `PUT` する（手順は下と同じ）。
 3. クラウドでビルドして候補を作る（公開中の環境やアプリオーナーは変えない）。
 
 ```
 POST /apps/{app}/builds   {"upload_id": "<uuid>"}
-→ 200 {"candidate_id": "<uuid>", "build_id": "<64 hex>", "source_id": "<64 hex>", "toolchain": "v1", "warnings": [...], "doc_check": {...}}
+→ 200 {"candidate_id": "<uuid>", "build_id": "<64 hex>", "source_id": "<64 hex>", "toolchain": "v1", "warnings": [...], "doc_check": {...},
+        "tests": {"state": "running" | "none" | "not_run", "reason": "unavailable"}}
+```
+
+`tests` があるソースは、ビルドとは別にクラウドでテストが流れる（落ちてもビルドとステージングは止めない）。結果は `GET /apps/{app}` の `tests`。同じソースを今のエンジンで流し直すには:
+
+```
+POST /apps/{app}/tests    {} （今のステージングのソース） | {"source_id": "<64 hex>"}
+→ 202 {"state": "running", "source_id", "engine_commit"}
 ```
 
 4. 候補をステージングへ公開する（24 時間有効、作成した本人のみ）。
@@ -120,7 +135,7 @@ GET /apps/{app}/source?env=prod|staging[&version=<番号>]
 → 200 {"app", "env", "version", "generation", "build_id", "source_id", "toolchain", "url": "<5 分間有効な署名付き GET URL>", "expires_at"}
 ```
 
-- 公開済みのバージョン（`prod` 既定）の gzip 圧縮ソースアーカイブを返す（`format: 1` または `docs` を含む `format: 2`）。展開後の SHA-256 が `source_id` と一致することを検証する。
+- 公開済みのバージョン（`prod` 既定）の gzip 圧縮ソースアーカイブを返す（`format: 1`、`docs` を含む `format: 2`、`tests` を含む `format: 3`）。展開後の SHA-256 が `source_id` と一致することを検証する。
 - 未公開のビルド候補は返さない。アプリオーナー以外は 403。オンラインソース導入前のバージョンは 404 `source_not_available`。
 
 ### 旧形式（`appbase.json` がない既存作業コピー）
@@ -240,12 +255,31 @@ GET  /api/ext/v1/lists/{entity}/{id}              → {"id", <fields の項目>.
 ## 本番と戻す
 
 ```
-POST /apps/{app}/promote    {"confirm_production": true, "expected_staging_generation": "<uuid（ゲート有効時のソース付き昇格は必須）>"}
+POST /apps/{app}/promote    {"confirm_production": true, "expected_staging_generation": "<uuid（ゲート有効時のソース付き昇格は必須）>", "confirm_tests_removed": true（任意）}
 POST /apps/{app}/rollback   {"env": "staging" | "prod", "confirm_production": true}   一つ前の互換なバージョンへ（データは戻らない）
 ```
 
 - 本番を変える要求は、毎回 `confirm_production: true` がないと 428（前の要求の確認は引き継がない）。アプリオーナーだけ。
 - ドキュメント本番昇格ゲートが有効なセルでソース付きビルドを昇格するときは、`GET /apps/{app}` で確認した `environments.staging.generation` を `expected_staging_generation` に渡す（未指定は 422 `generation_required`、確認後にステージングが変わっていれば 409 `staging_changed`）。`docs/app.md` が本番公開の最低基準を満たさない場合は 422 `doc_required`（`details.missing` に不足理由）を返す。レガシービルドと `rollback` は対象外。
+- ステージングのソースに `tests/` があるときは、そのソースと今のエンジンで完了した結果だけを見る: 落ちたテストがあれば 422 `tests_failed`（`details` は値を含まない結果）、結果がない・実行中・エンジンが違えば 409 `tests_pending`、時間切れなどで不明なら 409 `tests_unknown`（どちらも `POST /apps/{app}/tests` で流し直す）。本番のソースにテストがありステージングのソースにないときは、`confirm_tests_removed: true` がなければ 409 `tests_removed`。テストのないアプリは対象外。
+
+## データの一括エクスポートとステージング初期化
+
+`scope=deploy_data` を付けて承認した端末トークン（`login --data`）だけが使え、通常の公開用トークンは 403 `insufficient_scope` で拒否される。アプリオーナーだけ。
+
+```
+GET  /apps/{app}/{env}/entities/{entity}/export?format=json|csv&after=<record_id>&limit=500
+     JSON: → 200 {"entity", "has_states", "fields": [{"id", "name", "type"}], "records": [...], "next_after": "<id>" | null, "has_more": bool}
+     CSV:  → 200 text/csv; charset=utf-8（UTF-8 BOM + CRLF、OWASP 数式先頭 ' 付与。ヘッダー x-has-more / x-next-after）
+GET  /apps/{app}/staging/reset
+     → 200 {"available", "mode", "state": "idle"|"requested"|"stopping"|"purging"|"restoring"|"done"|"failed", "stage", "seq", "reset_id", "requested_at", "finished_at", "failed_reason", "deleted"}
+POST /apps/{app}/staging/reset   {"confirm": "<app>", "request_id": "<uuid>", "expected_seq": <int>}
+     → 200 GET と同じ形式（受け付け時 requested / 処理中・完了後の状態）
+```
+
+- `export` は主キー順（`record_id ASC`）のキーセットページング。1 ページは最大 500 件かつ約 1.5 MiB（応答上限未満）に収める。
+- `/apps/{app}/{env}/reset` の `{env}` が `staging` 以外のとき（`prod` など）は、トークンの範囲によらず常に 403 `forbidden` で拒否される。
+- `confirm` は対象アプリ ID と一致しなければ拒否される。処理中は対象ステージング環境の書き込みを止め、完了後に権限を復元して `WriteBudget` 残高を精算する。データの一括インポート（CSV/JSON）は管理画面の「データ」タブで行う。
 
 ## 止まった公開
 

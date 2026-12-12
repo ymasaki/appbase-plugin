@@ -2,32 +2,40 @@
 // AppBase skill: create an app from the template and publish it to an AppBase cloud through
 // the developer deploy API (references/api.md). Node.js 20+ only, no packages.
 //
-//   appbase.mjs login <https://www.<domain>>    approve this terminal in the browser (start + wait)
-//   appbase.mjs login-start <https://www.<domain>> / login-wait
+//   appbase.mjs login <https://www.<domain>> [--data]   approve this terminal in the browser (start + wait)
+//   appbase.mjs login-start <https://www.<domain>> [--data] / login-wait
 //   appbase.mjs logout | whoami | apps [--prefix <id>] [--after <cursor>] [--all] | status <app>
 //   appbase.mjs new <dir> --id <app_id> --name <表示名> [--no-install]
 //   appbase.mjs migrate <app_dir>               opt an existing workspace into cloud source builds (appbase.json)
 //   appbase.mjs pull <app> <dir> [--env prod|staging] [--version <n>] [--no-install]
 //                                              restore a published app's source workspace from the cloud
 //   appbase.mjs check <app_dir> [--spec-only] [--rights]
+//   appbase.mjs verify-ui <app_dir> [--shots <dir>] [--json] [--role <id>]
+//                                              verify built UI in a headless browser with mock data
 //   appbase.mjs request <app_dir>               ask the tenant administrator to allow outside connections
 //   appbase.mjs expose <app> --file <request.json> [--env staging|prod] | expose <app> --status
 //                                              request what an environment lets members read from outside
+//   appbase.mjs export <app> --entity <entity> [--env staging|prod] [--format json|csv] [--out <file>]
+//                                              export all records of an entity (requires login --data)
+//   appbase.mjs reset-staging <app> --confirm <app> [--wait] [--timeout <sec>]
+//                                              reset staging data only (requires login --data; prod always refused)
 //   appbase.mjs stage <app_dir> [--notes <text>] [--no-typecheck] [--no-build]
-//   appbase.mjs promote <app> --confirm-production [--expected-generation <uuid>]
+//   appbase.mjs promote <app> --confirm-production [--expected-generation <uuid>] [--confirm-tests-removed]
+//   appbase.mjs rerun-tests <app> [--source <source_id>]   run staging's tests again with the current engine
 //   appbase.mjs rollback <app> --env staging|prod [--confirm-production]
 //   appbase.mjs resume|cancel <operation> [--app <app>] [--confirm-production]
 //
 // The token is kept in ~/.config/appbase/credentials.json (0600) and is never printed.
 // Options: --site <https://www.<domain>> (or APPBASE_SITE) picks the cloud; APPBASE_CONFIG_DIR
 // moves the credentials directory.
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
+import { formatReport, verifyUi } from './verify-ui.mjs';
 
 const SKILL = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const API = '/_deploy/v1';
@@ -42,6 +50,11 @@ const MAX_DOC_FILE_BYTES = 32 * 1024;
 const MAX_DOC_TOTAL_BYTES = 128 * 1024;
 const MAX_DOC_PATH_LEN = 240;
 const MAX_PROPERTY_KEYS = 200;
+// The app's tests (docs/design/server-tests.md §3): tests/*.yaml, flat, at most 200 files and 1 MiB.
+const MAX_TEST_FILES = 200;
+const MAX_TEST_BYTES = 1024 * 1024;
+const TEST_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]*\.yaml$/;
+const TESTS_FORMAT = 1;
 const UI_SRC_EXTS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.css', '.json']);
 const PROPERTY_SCAN_EXTS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs']);
 const SERVER_EXTS = new Set(['.ts', '.js', '.mjs', '.json']);
@@ -115,7 +128,7 @@ function parse(argv) {
     const a = argv[i];
     if (!a.startsWith('--')) { args.push(a); continue; }
     const key = a.slice(2);
-    if (['confirm-production', 'no-install', 'no-build', 'no-typecheck', 'spec-only', 'rights', 'open', 'all', 'status'].includes(key)) flags[key] = true;
+    if (['confirm-production', 'confirm-tests-removed', 'no-install', 'no-build', 'no-typecheck', 'spec-only', 'rights', 'open', 'all', 'status', 'data', 'wait', 'json'].includes(key)) flags[key] = true;
     else if (i + 1 < argv.length) flags[key] = argv[++i];
     else throw new Fail(`--${key} に値がありません`);
   }
@@ -171,7 +184,7 @@ async function call(site, method, path, body, { token, allow = [] } = {}) {
   const text = await response.text();
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch { data = null; }
-  if (response.ok || allow.includes(response.status)) return { status: response.status, data };
+  if (response.ok || allow.includes(response.status)) return { status: response.status, data, text };
   const message = data?.error?.message || `HTTP ${response.status}`;
   const error = new Fail(message);
   error.status = response.status;
@@ -181,16 +194,21 @@ async function call(site, method, path, body, { token, allow = [] } = {}) {
 }
 
 // ---- login -------------------------------------------------------------------------------
-function loginStart(siteArg) {
+function loginStart(siteArg, flags = {}) {
   const site = siteOrigin(siteArg);
   const secret = randomBytes(32).toString('hex');
   const code = sha256(secret);
-  writePrivate(PENDING, { site, secret, created_at: new Date().toISOString() });
-  const url = `${site}/deploy-login?code=${code}`;
+  const scope = flags.data ? 'deploy_data' : null;
+  writePrivate(PENDING, { site, secret, ...(scope ? { scope } : {}), created_at: new Date().toISOString() });
+  const url = scope ? `${site}/deploy-login?code=${code}&scope=${scope}` : `${site}/deploy-login?code=${code}`;
+  const extra = scope === 'deploy_data'
+    ? ['注意: --data を指定したため、承認するとデータの一括エクスポートとステージング初期化も許可されます。']
+    : [];
   say(
     'ブラウザで次のアドレスを開き、AppBase にログインして「承認する」を押してください（10 分以内）:',
     `  ${url}`,
     `照合コード: ${code.slice(0, 4).toUpperCase()}-${code.slice(4, 8).toUpperCase()}（画面の照合コードと同じか確かめてください）`,
+    ...extra,
   );
   return { site, url };
 }
@@ -203,11 +221,19 @@ async function loginWait({ timeoutSeconds = 600 } = {}) {
     if (status === 200 && data?.token) {
       const creds = readJson(CREDENTIALS, { sites: {} });
       creds.sites ||= {};
-      creds.sites[pending.site] = { token: data.token, user: data.user, tenant: data.tenant, expires_at: data.expires_at };
+      const scope = data.scope ?? pending.scope ?? null;
+      creds.sites[pending.site] = {
+        token: data.token,
+        user: data.user,
+        tenant: data.tenant,
+        expires_at: data.expires_at,
+        ...(scope ? { scope } : {}),
+      };
       creds.default = pending.site;
       writePrivate(CREDENTIALS, creds);
       rmSync(PENDING, { force: true });
-      say(`ログインしました: ${data.user}（${data.tenant}）。${data.expires_at.slice(0, 10)} まで有効です。`);
+      const scopeText = scope === 'deploy_data' ? '（範囲: 公開＋データ操作）' : '';
+      say(`ログインしました: ${data.user}（${data.tenant}）${scopeText}。${data.expires_at.slice(0, 10)} まで有効です。`);
       return;
     }
     await new Promise((r) => setTimeout(r, 3000));
@@ -716,7 +742,7 @@ function create(dirArg, flags) {
       'run the AppBase skill\'s `appbase.mjs check .` (the cloud validates spec/, type-checks\n  and builds the UI)',
     ]]);
     fill('docs/app.md');
-    writeFileSync(join(tmp, 'appbase.json'), JSON.stringify({ toolchain: DEFAULT_TOOLCHAIN }, null, 2) + '\n');
+    writeAppBaseConfig(tmp, DEFAULT_TOOLCHAIN);
     if (!flags['no-install']) npm(join(tmp, 'ui'), ['install', '--no-audit', '--no-fund']);
     execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: tmp });
     execFileSync('git', ['add', '-A'], { cwd: tmp });
@@ -771,6 +797,78 @@ function collectDocs(dir) {
   entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   for (const [k, v] of entries) out[k] = v;
   return out;
+}
+
+// The app's tests: the files of tests/ named *.yaml (not those starting with _ or .), as the
+// local `appbase test` runs them. Other entries of tests/ are neither read nor sent.
+function collectTests(dir) {
+  const root = join(dir, 'tests');
+  const st = lstatSync(root, { throwIfNoEntry: false });
+  if (!st) return {};
+  if (!st.isDirectory()) throw new Fail('tests は実際のフォルダである必要があります（リンクは使えません）');
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const out = {};
+  let count = 0;
+  let total = 0;
+  for (const entry of readdirSync(root, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+    if (entry.name.startsWith('_') || entry.name.startsWith('.') || !entry.name.endsWith('.yaml')) continue;
+    if (!entry.isFile()) throw new Fail(`tests/${entry.name} は通常のファイルにしてください（リンクやフォルダは使えません）`);
+    if (!TEST_NAME_RE.test(entry.name) || entry.name.length > 120) {
+      throw new Fail(`tests/${entry.name} の名前に使えない文字があります（英数字・_・-・. で 120 文字まで、.yaml で終わる）`);
+    }
+    count += 1;
+    if (count > MAX_TEST_FILES) throw new Fail(`tests/ のテストが上限（${MAX_TEST_FILES} ファイル）を超えています`);
+    const raw = readFileSync(join(root, entry.name));
+    total += raw.length;
+    if (total > MAX_TEST_BYTES) throw new Fail(`tests/ の合計が上限（1 MiB）を超えています（tests/${entry.name} で ${total} バイト）`);
+    if (raw.includes(0)) throw new Fail(`tests/${entry.name} に NUL バイトは使えません`);
+    try { out[entry.name] = decoder.decode(raw); } catch { throw new Fail(`tests/${entry.name} は UTF-8 テキストである必要があります`); }
+  }
+  return out;
+}
+
+// A folder with tests says so in appbase.json (tests_format), so a plugin that does not know
+// tests refuses the folder instead of publishing it without them (docs/design/server-tests.md §3).
+function markTests(dir, cfg, tests) {
+  if (!cfg || cfg.testsFormat || !Object.keys(tests).length) return;
+  writeAppBaseConfig(dir, cfg.toolchain);
+  cfg.testsFormat = TESTS_FORMAT;
+}
+
+const RESULT_TEXT = { passed: '通過', failed: '失敗', unknown: '不明' };
+const UNKNOWN_TEXT = { seed: 'seed の手順（まだクラウドで流せません）', time: '時間切れ' };
+
+// The redacted results (file, step, kind of check, field, status codes; never values).
+function printTestReport(report, indent = '') {
+  if (!report || typeof report !== 'object') return;
+  for (const f of report.files || []) {
+    say(`${indent}tests/${f.file}: ${RESULT_TEXT[f.result] || f.result}（手順 OK ${f.passed} / NG ${f.failed} / 不明 ${f.unknown}）`);
+  }
+  for (const f of report.failures || []) {
+    const where = f.step ? `手順 ${f.step}` : 'ファイル';
+    const field = f.field ? ` 項目 ${f.field}` : '';
+    const status = f.expected_status !== undefined || f.actual_status !== undefined
+      ? `（期待 ${f.expected_status ?? '成功'} / 実際 ${f.actual_status ?? '-'}）`
+      : '';
+    say(`${indent}  NG tests/${f.file} ${where}: ${f.check}${field}${status}`);
+  }
+  for (const u of report.unknown || []) {
+    say(`${indent}  不明 tests/${u.file} 手順 ${u.step}: ${UNKNOWN_TEXT[u.why] || u.why}`);
+  }
+}
+
+function printCheckTests(t) {
+  if (!t || typeof t !== 'object') return;
+  if (t.state === 'done') {
+    const files = t.report?.files?.length ?? (t.passed + t.failed + t.unknown);
+    say(`テスト（${files} ファイル）: 通過 ${t.passed} / 失敗 ${t.failed} / 不明 ${t.unknown}`);
+    printTestReport(t.report, '  ');
+    if (t.failed || t.unknown) say('  手元に AppBase のエンジンがあれば、appbase test <アプリのフォルダ> で各手順の詳しい結果を見られます。');
+  } else if (t.state === 'not_run') {
+    say(`テストは流していません: ${t.message || t.reason}`);
+  } else if (t.state === 'invalid') {
+    say(`テストを受け付けられません: ${t.message || t.code}`);
+  }
 }
 
 function extractPropertyKeys(dir) {
@@ -831,18 +929,25 @@ async function check(dirArg, flags) {
   const spec = specSources(dir);
   const docs = collectDocs(dir);
   const propertyKeys = extractPropertyKeys(dir);
+  const tests = collectTests(dir);
+  markTests(dir, readAppBaseConfig(dir), tests);
   const body = { spec };
   if (Object.keys(docs).length) body.docs = docs;
   if (propertyKeys.length) body.property_keys = propertyKeys;
+  const hasTests = Object.keys(tests).length > 0;
+  const withTests = hasTests ? { ...body, tests } : body;
   let ok = true;
+  let testsFailed = false;
   const specOnly = { spec };
-  const sendBody = Buffer.byteLength(JSON.stringify(body), 'utf8') <= MAX_JSON
-    ? body
-    : (Buffer.byteLength(JSON.stringify(specOnly), 'utf8') <= MAX_JSON ? specOnly : null);
+  const fits = (b) => Buffer.byteLength(JSON.stringify(b), 'utf8') <= MAX_JSON;
+  const sendBody = fits(withTests) ? withTests : fits(body) ? body : (fits(specOnly) ? specOnly : null);
   if (!sendBody) {
     say('spec が大きいため、事前の検査は省きます（公開のときに同じ検査が行われます）。');
   } else {
-    if (sendBody !== body) {
+    if (hasTests && sendBody !== withTests) {
+      say('テストを含めると大きすぎるため、check ではテストを流しません。stage のクラウドビルドの後に流れるので、結果は appbase.mjs status で確かめてください。');
+    }
+    if (sendBody === specOnly && body !== specOnly) {
       say('docs/ が大きいため、ドキュメントの事前検査は省きます（stage のクラウドビルド時に検査されます）。');
     }
     const site = currentSite(flags);
@@ -856,9 +961,12 @@ async function check(dirArg, flags) {
     if (flags.rights && typeof data.rights_text === 'string') say('', '権限の一覧:', data.rights_text.trimEnd());
     ok = data.ok;
     say(ok ? `spec の検査に合格しました（${data.app}）。` : 'spec の検査でエラーがありました。');
+    printCheckTests(data.tests);
+    testsFailed = data.tests?.state === 'done' && data.tests.failed > 0;
   }
   if (!flags['spec-only']) npm(join(dir, 'ui'), ['run', 'check']);
   if (!ok) throw new Fail('spec を直してから、もう一度 check してください');
+  if (testsFailed) throw new Fail('テストが失敗しました。spec の誤りか、テストの期待が古いかを利用者に業務の言葉で確かめてから直してください');
   say(`アイコン: ${requireIcon(dir)}`);
 }
 
@@ -959,12 +1067,23 @@ function readAppBaseConfig(dir) {
   let cfg;
   try { cfg = JSON.parse(readFileSync(path, 'utf8')); } catch { throw new Fail('appbase.json を JSON として読めません'); }
   if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) throw new Fail('appbase.json の形式が違います');
-  const unknownKeys = Object.keys(cfg).filter((k) => k !== 'toolchain');
+  const unknownKeys = Object.keys(cfg).filter((k) => k !== 'toolchain' && k !== 'tests_format');
   if (unknownKeys.length) throw new Fail(`appbase.json に未知の項目があります: ${unknownKeys.join('、')}`);
   if (typeof cfg.toolchain !== 'string' || !TOOLCHAIN_RE.test(cfg.toolchain)) {
     throw new Fail(`appbase.json の toolchain（${String(cfg.toolchain)}）が正しくありません`);
   }
-  return { toolchain: cfg.toolchain };
+  if (cfg.tests_format !== undefined && cfg.tests_format !== TESTS_FORMAT) {
+    throw new Fail(`appbase.json の tests_format（${String(cfg.tests_format)}）にこのプラグインは対応していません。プラグインを更新してください`);
+  }
+  return { toolchain: cfg.toolchain, testsFormat: cfg.tests_format };
+}
+
+// appbase.json: the toolchain, and tests_format when the folder has (or may get back) tests: a
+// folder this plugin made or pulled, or one with tests/. A plugin that does not know tests
+// refuses such a folder instead of publishing it without them (docs/design/server-tests.md §3).
+function writeAppBaseConfig(dir, toolchain, tests = true) {
+  const cfg = tests ? { toolchain, tests_format: TESTS_FORMAT } : { toolchain };
+  writeFileSync(join(dir, 'appbase.json'), JSON.stringify(cfg, null, 2) + '\n');
 }
 
 function toolchainAssetDir(toolchain) {
@@ -1066,10 +1185,13 @@ function collectSourceUpload(dir, toolchain) {
   const ui_public = collectPublicFiles(dir);
   const spec = specSources(dir);
   const docs = collectDocs(dir);
+  const tests = collectTests(dir);
   const hasDocs = Object.keys(docs).length > 0;
-  const payload = { format: hasDocs ? 2 : 1, toolchain, spec, ui_src, ui_public };
+  const hasTests = Object.keys(tests).length > 0;
+  const payload = { format: hasTests ? 3 : hasDocs ? 2 : 1, toolchain, spec, ui_src, ui_public };
   if (Object.keys(server).length) payload.server = server;
   if (hasDocs) payload.docs = docs;
+  if (hasTests) payload.tests = tests;
   return payload;
 }
 
@@ -1179,7 +1301,7 @@ function migrate(dirArg) {
       throw new Fail('ui/build.mjs が標準テンプレートから変更されています。クラウドビルドは標準規約（ui/src/main.tsx・ui/src/<id>/main.tsx）でビルドするため、ui/build.mjs を標準構成へ戻してから migrate してください');
     }
   }
-  writeFileSync(join(dir, 'appbase.json'), JSON.stringify({ toolchain: DEFAULT_TOOLCHAIN }, null, 2) + '\n');
+  writeAppBaseConfig(dir, DEFAULT_TOOLCHAIN, Object.keys(collectTests(dir)).length > 0);
   say(`オンラインソースビルド（toolchain: ${DEFAULT_TOOLCHAIN}）へ移行しました（appbase.json を作成）。`, '次回から appbase.mjs stage でソースをクラウドに保存してビルドします。');
   if (!hasAppDoc) {
     say('案内: docs/app.md がまだありません。AI に既存コードから下書きを作成してもらってから本番公開してください。');
@@ -1226,7 +1348,7 @@ async function pull(appArg, outArg, flags) {
   }
   let archive;
   try { archive = JSON.parse(plain.toString('utf8')); } catch { throw new Fail('ソースアーカイブの JSON が壊れています'); }
-  if (![1, 2].includes(archive.format) || archive.toolchain !== data.toolchain) {
+  if (![1, 2, 3].includes(archive.format) || archive.toolchain !== data.toolchain) {
     throw new Fail('ソースアーカイブの形式またはツールチェーンがこのプラグインと一致しません。プラグインを更新してからやり直してください');
   }
   const docsEntries = archive.docs === undefined ? [] : (
@@ -1240,6 +1362,15 @@ async function pull(appArg, outArg, flags) {
   }
   if (archive.format === 2 && docsEntries.length === 0) {
     throw new Fail('ソースアーカイブの形式とドキュメント内容が一致しません（format=2 に docs がありません）');
+  }
+  const testEntries = archive.tests === undefined ? [] : (
+    archive.tests && typeof archive.tests === 'object' && !Array.isArray(archive.tests)
+      ? Object.entries(archive.tests)
+      : null
+  );
+  if (testEntries === null) throw new Fail('ソースアーカイブの tests 形式が不正です');
+  if ((archive.format === 3) !== (testEntries.length > 0)) {
+    throw new Fail(`ソースアーカイブの形式とテストの内容が一致しません（format=${archive.format}）`);
   }
 
   const assets = join(SKILL, 'assets');
@@ -1276,9 +1407,19 @@ async function pull(appArg, outArg, flags) {
       seenDocLower.add(lower);
       writeSafe(join(tmp, 'docs'), rel, text);
     }
+    const seenTestLower = new Set();
+    for (const [name, text] of testEntries) {
+      if (typeof text !== 'string' || text.includes('\0') || !TEST_NAME_RE.test(name) || name.length > 120) {
+        throw new Fail(`アーカイブに不正なテストがあります: ${name}`);
+      }
+      const lower = name.toLowerCase();
+      if (seenTestLower.has(lower)) throw new Fail(`アーカイブに大文字と小文字だけが違うテストがあります: ${name}`);
+      seenTestLower.add(lower);
+      writeSafe(join(tmp, 'tests'), name, text);
+    }
     cpSync(join(tcDir, 'ui'), join(tmp, 'ui'), { recursive: true });
     cpSync(join(tcDir, 'sdk'), join(tmp, 'ui', 'vendor', 'appbase-sdk'), { recursive: true });
-    writeFileSync(join(tmp, 'appbase.json'), JSON.stringify({ toolchain: data.toolchain }, null, 2) + '\n');
+    writeAppBaseConfig(tmp, data.toolchain);
     const reference = readFileSync(join(assets, 'spec-README.md'), 'utf8');
     cpSync(join(assets, 'spec-reference'), join(tmp, 'reference'), { recursive: true });
     const appName = readAppName(archive.spec?.['app.yaml'] || '', appArg);
@@ -1327,6 +1468,7 @@ async function stage(dirArg, flags) {
     requireIcon(dir, { dist: false });
     if (!flags['no-typecheck'] && !flags['no-build']) npm(join(dir, 'ui'), ['run', 'typecheck']);
     const payload = collectSourceUpload(dir, cfg.toolchain);
+    markTests(dir, cfg, payload.tests || {});
     const bytes = Buffer.from(JSON.stringify(payload));
     if (bytes.length > MAX_BUNDLE) throw new Fail('ソースアップロードが大きすぎます（16 MiB まで）');
     const digest = sha256(bytes);
@@ -1351,6 +1493,8 @@ async function stage(dirArg, flags) {
     }
     for (const w of built.warnings || []) say(`注意: ${formatWarning(w)}`);
     printDocCheck(built.doc_check);
+    if (built.tests?.state === 'running') say('テストをクラウドで実行中です。status で結果を確かめてください。');
+    else if (built.tests?.state === 'not_run') say(`テストはまだクラウドで流せません（${built.tests.reason || '-'}）。本番へ出す前に appbase.mjs rerun-tests ${app} で流し直してください。`);
     try {
       const { data } = await call(site, 'POST', `/apps/${app}/stage`, { candidate_id: built.candidate_id, notes }, { token });
       published(data);
@@ -1362,6 +1506,10 @@ async function stage(dirArg, flags) {
   }
 
   // Legacy path (workspace without appbase.json): build locally and upload {spec, files, jobs, packages}.
+  // A legacy upload carries no tests: stop rather than publish without them (#299).
+  if (Object.keys(collectTests(dir)).length) {
+    throw new Fail(`このフォルダはまだ旧形式のため、tests/ のテストを公開物に含められません。先に appbase.mjs migrate ${dirArg || '.'} で移行してから stage してください`);
+  }
   if (!flags['no-build']) npm(join(dir, 'ui'), ['run', 'check']);
   const builtDir = appDir(dirArg, { dist: true });
   const app = appId(builtDir);
@@ -1437,8 +1585,34 @@ function report(data) {
       }
     }
   }
+  reportTests(data.tests, data.app);
   for (const op of data.unfinished_operations || []) say(`止まっている操作: ${op.operation}（${op.env} の ${op.action}、版 ${op.version}）`);
   if (data.urls) say(`ステージング: ${data.urls.staging}`, `本番: ${data.urls.prod}`);
+}
+
+const TESTS_STATE = { none: 'テストなし', running: '実行中', pending: '結果待ち（今のエンジンでの結果がまだありません）', unavailable: 'このセルではまだ流せません' };
+
+// Staging's tests (docs/design/server-tests.md §4) and whether production may take staging now.
+function reportTests(t, app) {
+  if (!t || typeof t !== 'object') return;
+  const s = t.staging;
+  if (!s) {
+    say('テスト（ステージング）: オンラインソースのビルドではないため対象外');
+  } else if (s.state === 'done') {
+    say(`テスト（ステージング）: ${RESULT_TEXT[s.result] || s.result || '-'}（通過 ${s.passed} / 失敗 ${s.failed} / 不明 ${s.unknown}、${s.ran_at || '-'} に実行）`);
+    printTestReport(s.report, '  ');
+  } else {
+    say(`テスト（ステージング）: ${TESTS_STATE[s.state] || s.state}`);
+  }
+  if (t.prod_has_tests && s && !s.has_tests) say('  注意: 本番のソースにはテストがありますが、ステージングのソースにはありません。');
+  const p = t.promote;
+  if (p) {
+    if (p.allowed) say('本番への公開（テストの条件）: 出せます');
+    else say(`本番への公開（テストの条件）: 止まります（${p.code || '-'}）${p.message ? `: ${p.message}` : ''}`);
+    if (['tests_pending', 'tests_unknown'].includes(p.code) && s?.state !== 'running') {
+      say(`  流し直し: appbase.mjs rerun-tests ${app}`);
+    }
+  }
 }
 
 // No answer, or a gateway's: the request may or may not have been carried out.
@@ -1447,6 +1621,23 @@ function report(data) {
 const unknown = (e) => (!e.status || e.status === 502 || e.status === 503 || e.status === 504) && !['advisories_unavailable', 'sources_not_available', 'source_docs_not_available'].includes(e.code);
 
 function promoteDocHelp(e) {
+  if (e?.code === 'tests_failed') {
+    printTestReport(e.details?.report ?? e.details);
+    console.error('appbase: テストが失敗したため本番に出していません。今回の変更でその決まりを変えたいのかを利用者に業務の言葉で確かめ、spec かテストを直して stage からやり直してください');
+    return;
+  }
+  if (e?.code === 'tests_pending') {
+    console.error(`appbase: テストの結果がまだありません。appbase.mjs status で終わるのを待つか、appbase.mjs rerun-tests <アプリID> で今のエンジンで流し直してから promote してください`);
+    return;
+  }
+  if (e?.code === 'tests_unknown') {
+    console.error('appbase: テストの結果が不明（時間切れや実行の失敗）のため本番に出していません。appbase.mjs rerun-tests <アプリID> で流し直してください');
+    return;
+  }
+  if (e?.code === 'tests_removed') {
+    console.error('appbase: 本番のソースにあったテストが、ステージングのソースにありません。テストを外すことを利用者が明示して同意したときだけ --confirm-tests-removed を付けて promote してください');
+    return;
+  }
   if (e?.code === 'doc_required') {
     for (const m of e.details?.missing || []) console.error(`  - ${m}`);
     console.error('appbase: AI に既存コードや仕様から docs/app.md の下書き・補完を作成してもらい、check → stage → status で確認してから promote をやり直してください');
@@ -1480,7 +1671,7 @@ async function production(kind, target, flags) {
   const body = kind === 'rollback'
     ? { env: flags.env, confirm_production: confirm }
     : kind === 'promote'
-      ? { confirm_production: true, ...(flags['expected-generation'] !== undefined ? { expected_staging_generation: flags['expected-generation'] } : {}) }
+      ? { confirm_production: true, ...(flags['expected-generation'] !== undefined ? { expected_staging_generation: flags['expected-generation'] } : {}), ...(flags['confirm-tests-removed'] ? { confirm_tests_removed: true } : {}) }
       : { confirm_production: confirm };
   let data;
   try {
@@ -1493,6 +1684,19 @@ async function production(kind, target, flags) {
   if (kind === 'promote' || kind === 'rollback') return published(data);
   if (kind === 'cancel') say(`取り消しました。${data.app} の ${data.env} は前の版で動いています。`);
   else published(data);
+}
+
+// Runs the tests of staging's source (or the given source) again with the current engine.
+async function rerunTests(app, flags) {
+  if (!app || !/^[a-z][a-z0-9_]{0,62}$/.test(app)) throw new Fail('使い方: appbase.mjs rerun-tests <アプリID> [--source <source_id>]');
+  const body = {};
+  if (flags.source !== undefined) {
+    if (!/^[0-9a-f]{64}$/.test(String(flags.source))) throw new Fail('--source はソース ID（64 文字の 16 進数）で指定してください');
+    body.source_id = flags.source;
+  }
+  const site = currentSite(flags);
+  const { data } = await call(site, 'POST', `/apps/${app}/tests`, body, { token: tokenFor(site) });
+  say(`テストを流し直しています（ソース ${data?.source_id || '-'}、エンジン ${data?.engine_commit || '-'}）。appbase.mjs status ${app} で結果を確かめてください。`);
 }
 
 async function listApps(flags) {
@@ -1539,18 +1743,266 @@ async function listApps(flags) {
   throw new Fail('一覧のページ数が上限を超えました。全件取得は完了していません');
 }
 
+const FORMULA_START = /^[ \u3000]*[=+\-@\t\r\n＝＋－＠]/;
+function csvField(value) {
+  let text;
+  if (value === null || value === undefined) text = '';
+  else if (typeof value === 'boolean' || typeof value === 'number') text = String(value);
+  else if (typeof value === 'string') text = FORMULA_START.test(value) ? `'${value}` : value;
+  else {
+    const serialized = JSON.stringify(value);
+    text = FORMULA_START.test(serialized) ? `'${serialized}` : serialized;
+  }
+  return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
+
+function formatRecordsCsv(hasStates, fields, records) {
+  const headers = ['id', ...(hasStates ? ['state'] : []), ...fields.map((f) => f.id), 'created_at', 'updated_at'];
+  const lines = [headers.map((h) => csvField(h)).join(',')];
+  for (const rec of records) {
+    lines.push(headers.map((h) => csvField(rec?.[h] ?? null)).join(','));
+  }
+  return '\uFEFF' + lines.join('\r\n') + '\r\n';
+}
+
+function withDataScopeHint(site, e) {
+  if (e?.status === 403 && (e?.code === 'insufficient_scope' || /データ|deploy_data|権限/.test(e.message || ''))) {
+    const err = new Fail(`${e.message}\nデータ操作の権限を付けて appbase.mjs login ${site} --data でログインし直してください`);
+    err.status = e.status;
+    err.code = e.code;
+    return err;
+  }
+  return e;
+}
+
+const MAX_SAFE_DIGITS = '9007199254740991';
+const JSON_NUM_PARSE_RE = /^[+-]?(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/;
+function unsafeJsNumberReason(raw) {
+  const s = String(raw).trim();
+  const m = JSON_NUM_PARSE_RE.exec(s);
+  if (!m) return null;
+  const intPart = m[1] ?? '';
+  const fracPart = m[2] ?? m[3] ?? '';
+  const trimmedLeading = (intPart + fracPart).replace(/^0+/, '');
+  if (!trimmedLeading) return null;
+  const stripped = trimmedLeading.replace(/0+$/, '');
+  const trailingZeros = trimmedLeading.length - stripped.length;
+  let exp = 0;
+  if (m[4]) {
+    const expNeg = m[4].startsWith('-');
+    const expDigits = m[4].replace(/^[+-]/, '').replace(/^0+/, '') || '0';
+    if (expDigits.length > 9) return 'non_finite';
+    exp = expNeg ? -Number(expDigits) : Number(expDigits);
+  }
+  const n = Number(s);
+  if (!Number.isFinite(n) || n === 0) return 'non_finite';
+  const scale = exp - fracPart.length + trailingZeros;
+  const intDigitsCount = stripped.length + scale;
+  if (intDigitsCount > MAX_SAFE_DIGITS.length) return 'unsafe_int';
+  if (intDigitsCount === MAX_SAFE_DIGITS.length) {
+    if (scale >= 0) {
+      if (stripped + '0'.repeat(scale) > MAX_SAFE_DIGITS) return 'unsafe_int';
+    } else if (stripped.slice(0, MAX_SAFE_DIGITS.length) >= MAX_SAFE_DIGITS) {
+      return 'unsafe_int';
+    }
+  }
+  return null;
+}
+
+function findUnsafeJsonNumber(rawText) {
+  if (typeof rawText !== 'string') return null;
+  const numRe = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+  let i = 0;
+  while (i < rawText.length) {
+    const ch = rawText[i];
+    if (ch === '"') {
+      i++;
+      while (i < rawText.length) {
+        if (rawText[i] === '\\') i += 2;
+        else if (rawText[i] === '"') { i++; break; }
+        else i++;
+      }
+      continue;
+    }
+    if (ch === '-' || (ch >= '0' && ch <= '9')) {
+      numRe.lastIndex = i;
+      const m = numRe.exec(rawText);
+      if (m) {
+        const tok = m[0];
+        const reason = unsafeJsNumberReason(tok);
+        if (reason) return { token: tok, reason };
+        i += tok.length;
+        continue;
+      }
+    }
+    i++;
+  }
+  return null;
+}
+
+async function exportData(app, flags) {
+  if (!app || !/^[a-z][a-z0-9_]{0,62}$/.test(app)) {
+    throw new Fail('使い方: appbase.mjs export <アプリID> --entity <エンティティID> [--env staging|prod] [--format json|csv] [--out <パス>]');
+  }
+  const entity = flags.entity;
+  if (!entity || !/^[a-z][a-z0-9_]{0,63}$/.test(entity)) {
+    throw new Fail('エンティティ ID（--entity <エンティティID>）を指定してください');
+  }
+  const env = flags.env || 'staging';
+  if (!['staging', 'prod'].includes(env)) throw new Fail('--env は staging か prod を指定してください');
+  const format = flags.format || 'json';
+  if (!['json', 'csv'].includes(format)) throw new Fail('--format は json か csv を指定してください');
+
+  const site = currentSite(flags);
+  const token = tokenFor(site);
+  const records = [];
+  let after = null;
+  let hasStates = false;
+  let fields = null;
+  for (let page = 0; page < 10000; page++) {
+    const query = new URLSearchParams({ format: 'json', limit: '500' });
+    if (after) query.set('after', after);
+    let data;
+    let text;
+    try {
+      ({ data, text } = await call(site, 'GET', `/apps/${app}/${env}/entities/${entity}/export?${query}`, undefined, { token }));
+    } catch (e) {
+      throw withDataScopeHint(site, e);
+    }
+    const unsafeNum = findUnsafeJsonNumber(text);
+    if (unsafeNum !== null) {
+      if (unsafeNum.reason === 'non_finite') {
+        throw new Fail(`JavaScript で扱えない数値（${unsafeNum.token}）が含まれているため書き出せません。ローカル CLI（appbase export）または API の生応答をご利用ください`);
+      }
+      throw new Fail(`JavaScript で正確に扱えない大きな整数（${unsafeNum.token}）が含まれているため書き出せません。ローカル CLI（appbase export）または API の生応答をご利用ください`);
+    }
+    if (!data || typeof data !== 'object' || Array.isArray(data)
+      || !Array.isArray(data.records) || typeof data.has_more !== 'boolean'
+      || !data.records.every((r) => Boolean(r) && typeof r === 'object' && !Array.isArray(r) && typeof r.id === 'string' && r.id.length > 0)
+      || (page === 0 && (typeof data.has_states !== 'boolean' || !Array.isArray(data.fields)))) {
+      throw new Fail('エクスポート応答の形式が正しくありません');
+    }
+    if (page === 0) {
+      hasStates = data.has_states;
+      fields = data.fields;
+    }
+    records.push(...data.records);
+    if (!data.has_more) {
+      const output = format === 'csv'
+        ? formatRecordsCsv(hasStates, fields || [], records)
+        : JSON.stringify(records, null, 2) + '\n';
+      if (flags.out) {
+        writeFileSync(flags.out, output, 'utf8');
+        say(`書き出しました: ${flags.out}（${records.length} 件）`);
+      } else {
+        process.stdout.write(output);
+      }
+      return;
+    }
+    const next = data.next_after;
+    if (typeof next !== 'string' || !next || next === after) {
+      throw new Fail('エクスポートの継続位置が正しくありません。最初からやり直してください');
+    }
+    after = next;
+  }
+  throw new Fail('エクスポートのページ数が上限を超えました');
+}
+
+const RESET_ACTIVE_STATES = new Set(['requested', 'stopping', 'purging', 'restoring']);
+function printResetDeleted(data) {
+  const d = data?.deleted;
+  if (!d || typeof d !== 'object') return;
+  say(`消去件数: レコード ${d.records ?? 0} 件、履歴 ${d.history ?? 0} 件、ファイル ${d.files ?? 0} 件`);
+}
+
+async function resetStaging(app, flags) {
+  if (!app || !/^[a-z][a-z0-9_]{0,62}$/.test(app)) {
+    throw new Fail('使い方: appbase.mjs reset-staging <アプリID> --confirm <アプリID> [--wait] [--timeout <秒>]');
+  }
+  if (flags.env && flags.env !== 'staging') {
+    throw new Fail('本番環境（prod）のデータは初期化できません');
+  }
+  if (flags.confirm !== app) {
+    throw new Fail(`確認のため --confirm ${app} を指定してください`);
+  }
+  const site = currentSite(flags);
+  const token = tokenFor(site);
+  const fetchStatus = async () => {
+    try {
+      const { data } = await call(site, 'GET', `/apps/${app}/staging/reset`, undefined, { token });
+      if (!data || typeof data !== 'object' || typeof data.state !== 'string') {
+        throw new Fail('ステージング初期化の応答形式が正しくありません');
+      }
+      return data;
+    } catch (e) {
+      throw withDataScopeHint(site, e);
+    }
+  };
+  let cur = await fetchStatus();
+  if (!cur.available) {
+    throw new Fail('この環境ではまだステージングデータの初期化を使えません');
+  }
+  if (!RESET_ACTIVE_STATES.has(cur.state)) {
+    let res;
+    try {
+      ({ data: res } = await call(site, 'POST', `/apps/${app}/staging/reset`, {
+        confirm: app,
+        request_id: randomUUID(),
+        expected_seq: Number(cur.seq ?? 0),
+      }, { token }));
+    } catch (e) {
+      throw withDataScopeHint(site, e);
+    }
+    if (!res || typeof res !== 'object' || typeof res.state !== 'string') {
+      throw new Fail('ステージング初期化の応答形式が正しくありません');
+    }
+    cur = res;
+    if (cur.state === 'done') {
+      say(`ステージングデータを初期化しました: ${app}（reset_id: ${cur.reset_id ?? '-'}）`);
+      printResetDeleted(cur);
+      return;
+    }
+    say(`ステージングデータの初期化を受け付けました: ${app}（状態: ${cur.state}、reset_id: ${cur.reset_id ?? '-'}）`);
+  } else {
+    say(`ステージングデータの初期化が実行中です: ${app}（状態: ${cur.state}、reset_id: ${cur.reset_id ?? '-'}）`);
+  }
+  if (!flags.wait) return;
+  const targetId = cur.reset_id || null;
+  const timeoutSec = Number(flags.timeout || 900);
+  const pollMs = Math.max(20, Number(process.env.APPBASE_POLL_MS || 2000));
+  const until = Date.now() + timeoutSec * 1000;
+  while (Date.now() < until) {
+    await new Promise((r) => setTimeout(r, pollMs));
+    cur = await fetchStatus();
+    if (targetId && cur.reset_id && cur.reset_id !== targetId) {
+      throw new Fail('別のステージング初期化が開始されたため、この依頼の結果を確認できません');
+    }
+    if (cur.state === 'done') {
+      say(`ステージングデータの初期化が完了しました: ${app}（reset_id: ${cur.reset_id ?? '-'}）`);
+      printResetDeleted(cur);
+      return;
+    }
+    if (cur.state === 'failed') {
+      throw new Fail(`ステージングデータの初期化に失敗しました: ${cur.failed_reason || '理由不明'}`);
+    }
+  }
+  const latestStage = cur?.stage ? ` / ${cur.stage}` : '';
+  throw new Fail(`ステージングデータの初期化の完了待ちが時間切れになりました（reset_id: ${targetId ?? '-'}、最新状態: ${cur?.state ?? '-'}${latestStage}）。新しい初期化をやり直さず、GET /_deploy/v1/apps/${app}/staging/reset または管理画面で状態を確認してください`);
+}
+
 async function main() {
   const [command, ...rest] = process.argv.slice(2);
   const { args, flags } = parse(rest);
   switch (command) {
-    case 'login': loginStart(args[0] || flags.site || ''); return loginWait();
-    case 'login-start': loginStart(args[0] || flags.site || ''); return;
+    case 'login': loginStart(args[0] || flags.site || '', flags); return loginWait();
+    case 'login-start': loginStart(args[0] || flags.site || '', flags); return;
     case 'login-wait': return loginWait({ timeoutSeconds: Number(flags.timeout || 600) });
     case 'logout': return logout(flags);
     case 'whoami': {
       const site = currentSite(flags);
       const { data } = await call(site, 'GET', '/me', undefined, { token: tokenFor(site) });
-      return say(`${data.name ?? data.user}（${data.user}）、会社: ${data.tenant}、サービス: ${data.service}、ログインの期限: ${data.expires_at}`);
+      const scopeLabel = data.scope === 'deploy_data' ? '公開＋データ操作' : '公開のみ';
+      return say(`${data.name ?? data.user}（${data.user}）、会社: ${data.tenant}、サービス: ${data.service}、範囲: ${scopeLabel}、ログインの期限: ${data.expires_at}`);
     }
     case 'apps': {
       return listApps(flags);
@@ -1572,16 +2024,28 @@ async function main() {
     case 'migrate': return migrate(args[0]);
     case 'pull': return pull(args[0], args[1], flags);
     case 'check': return check(args[0], flags);
+    case 'verify-ui': {
+      const report = await verifyUi(args[0] || '.', {
+        shots: flags.shots || null,
+        role: flags.role || null,
+      });
+      say(flags.json ? JSON.stringify(report, null, 2) : formatReport(report));
+      if (report.status === 'fail') process.exitCode = 1;
+      return;
+    }
     case 'request': return request(args[0], flags);
     case 'expose': return expose(args[0], flags);
+    case 'export': return exportData(args[0], flags);
+    case 'reset-staging': return resetStaging(args[0], flags);
     case 'stage': return stage(args[0], flags);
+    case 'rerun-tests': return rerunTests(args[0], flags);
     case 'promote':
     case 'rollback':
     case 'resume':
     case 'cancel':
       return production(command, args[0], flags);
     default:
-      say(readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 21).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
+      say(readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 30).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
       if (command && command !== 'help') process.exitCode = 2;
   }
 }

@@ -68,8 +68,8 @@ const notice = await client.properties.get("notice_text");  // 管理画面で�
 外部の API（チャットへ送る、天気を読むなど）は、`spec/app.yaml` の `connections`（送り先の `base_url`・メソッド・呼べる役割・認証の方式と秘密の値のキー）で宣言し、
 画面から `client.connections.request(id, {method, path, query?, json?|form?|text?})` でエンジンに送らせる。返るのは `{status, body}`（`body` は文字列。JSON は自分で読む）。
 接続を許すのは会社のテナントの管理者（外部アクセスの方針。許されていない接続は `appbase.mjs request` で申請する。[api.md](api.md) の「外部アクセスの申請」）。秘密の値は、管理画面の「接続」タブでアプリオーナーが環境ごとに入れる（値は spec にもコードにも書かない）。詳細はアプリの `reference/connections.md`（同梱の `assets/spec-reference/connections.md`）。
-ブラウザから外部への直接 `fetch` は CSP で止まる。OAuth が要るサービス（Google カレンダーなど）・定期の自動送信はまだできないと利用者に伝える。
-外部のサービスから届く Webhook（チャットのボットなど）は `spec/app.yaml` の `webhooks` で受ける。署名の方式（HMAC-SHA256 のヘッダー・hex か base64）と本文の場所から入力への写し方を書き、`via: webhook` の作るコマンドを、管理画面で選んだメンバーとして動かす。
+ブラウザから外部への直接 `fetch` は CSP で止まる。OAuth が要るサービス（Google カレンダーなど）・ユーザーごとの接続・ファイル送信はまだできないと利用者に伝える（定期の自動送信は `triggers` や `jobs` から `send` 効果付きコマンドを動かす形で書ける）。
+外部のサービスから届く Webhook（チャットのボットなど）は `spec/app.yaml` の `webhooks` で受ける。署名の方式（`hmac_sha256` のほか Discord 等の `ed25519`、Stripe の `pick`/`timestamp_pick`、Meta の `verify_get`、Zoom の `challenge.hmac`、固定応答 `answer` に対応）と本文の場所から入力への写し方を書き、`via: webhook` の作るコマンドを、管理画面で選んだメンバーとして動かす。
 コマンドから外へ返信するときは効果 `send` で、宣言した接続から確定の後に最大1回送る。詳細は `reference/webhooks.md`。
 古い形の `webhooks`（`verify` などを持つもの）・`integrations`・`secrets`・`connectors`、効果 `call`、`via: call` は `appbase check` と読み込みで拒否される（`integrations`・`secrets`・`connectors` は `connections` を案内する）。
 
@@ -119,8 +119,8 @@ const notice = await client.properties.get("notice_text");  // 管理画面で�
 
 - リクエスト本文 64 KiB、1 レコード 64 KiB、画面のファイル 1 つ 3 MiB、成果物全体 16 MiB・1000 ファイル、AppSpec 256 KiB。超えると拒否される。
 - 予定の計算と `now`・`today` は日本時間。
-- 管理画面の定期実行（トリガー）は 1 回 500 件・45 秒まで。
-- 定期ジョブ（`app.yaml` の `jobs`。書き方は `reference/jobs.md`）は、クラウドではジョブの実行環境が入ったセルで動く。まだ入っていないセルへの公開は `jobs_not_available` で断られる。実行者は管理画面の「ジョブ」で環境ごとに選ぶ（選ばないと動かない）。1 つのコマンドを条件に合うレコードへ流すだけなら、管理画面のトリガーで書く。
+- 定期実行（トリガー）は `app.yaml` の `triggers` に書く（書き方は `reference/automatic.md`）。人ではなくアプリ（オーナーと同じ全ロール）として動くので、実行した人（`user`）を読むコマンドは書けない（`appbase check` が理由を示して断る）。管理画面では止める・再開・今すぐ実行だけで、`triggers` のあるアプリでは管理画面で新しく作れない。クラウドでは 1 回 100 件・45 秒まで（ローカルでは 500 件まで。超えると実行せず失敗として記録されるため `where` を絞る）。
+- 定期ジョブ（`app.yaml` の `jobs`。書き方は `reference/jobs.md`）は、クラウドではジョブの実行環境が入ったセルで動く。まだ入っていないセルへの公開は `jobs_not_available` で断られる。実行者は管理画面の「ジョブ」で環境ごとに選ぶ（選ばないと動かない）。1 つのコマンドを条件に合うレコードへ流すだけなら、`app.yaml` の `triggers` で書く。
 
 ## ドキュメント（`docs/app.md`）
 

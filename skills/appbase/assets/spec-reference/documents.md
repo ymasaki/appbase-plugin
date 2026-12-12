@@ -126,8 +126,9 @@ What happens:
   values in the command's transaction, from the records **before** the command, with the
   runner's rights (a record or a field they cannot read refuses the command, like any expression;
   only a set `all.<entity>` counts such records), and saves them as a job; nothing is made if the
-  command fails. A list has at most 500 rows (more refuses the command, like a set); one text at
-  most 10,000 characters, all values 512 KB.
+  command fails. A list has at most 1000 rows (more refuses the command with 422, saving nothing,
+  same memory and time bound as [Sets](expressions.md#sets-counting-and-adding-up-records)); one
+  text at most 10,000 characters, all values 512 KB.
 - After the commit the server renders the design in a process of its own (30 seconds,
   512 MB, 200 pages, a PDF of 10 MB, 4 MB in the cloud), keeps the PDF as a file of the
   runner (`ready`, like an uploaded one) and runs `then` as the same person with their current
@@ -154,7 +155,7 @@ What happens:
 For data another system reads (a payroll import, an audit ledger, a month's totals), a template
 can make a CSV instead: no design, just the records and the columns. Everything else is as for a
 PDF: the same `generate` and `via: generate`, the same rights (the runner's, before the
-command), the same 500 rows and checks, the same rights list (`CSV「…」を作り…`).
+command), the same 1000 rows and checks, the same rights list (`CSV「…」を作り…`).
 
 ```yaml
 # spec/templates/quote_lines_csv.yaml

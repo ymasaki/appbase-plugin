@@ -68,20 +68,30 @@ export function defineJob(fn: (ctx: JobContext) => Promise<JobResult> | JobResul
         budget: () => Math.max(0, start.budget - calls),
         log: (text) => {
           // At most 64 KiB of UTF-8, whole characters only, so the result always reaches the engine.
-          const piece = (logged ? "\n" : "") + String(text);
-          const size = encoder.encode(piece).length;
-          if (bytes + size <= MAX_LOG) {
-            logged += piece;
-            bytes += size;
+          if (bytes === MAX_LOG) return;
+          const value = String(text);
+          if (logged) {
+            logged += "\n";
+            bytes++;
+          }
+          const remaining = MAX_LOG - bytes;
+          // Three UTF-8 bytes per UTF-16 code unit is the upper bound (including lone surrogates).
+          if (value.length * 3 <= remaining) {
+            bytes += encoder.encode(value).length;
+            logged += value;
             return;
           }
-          for (const ch of piece) {
-            const n = encoder.encode(ch).length;
-            if (bytes + n > MAX_LOG) break;
-            logged += ch;
-            bytes += n;
+          // encodeInto stops before a character that would cross the boundary. Its read count
+          // indexes the original string, preserving lone surrogates just as an uncut log does.
+          const { read, written } = encoder.encodeInto(value, new Uint8Array(remaining));
+          if (read === value.length) {
+            logged += value;
+            bytes += written;
+          } else {
+            // Copy the bounded prefix so a tiny truncation cannot retain a very large log argument.
+            logged += structuredClone(value.slice(0, read));
+            bytes = MAX_LOG;
           }
-          bytes = MAX_LOG;
         },
       };
       try {

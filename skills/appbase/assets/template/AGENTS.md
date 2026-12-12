@@ -5,12 +5,14 @@ asked for the change is not an engineer. Work only inside this repository.
 
 ## Rules
 
-- Change only `spec/` (the app definition), `ui/src/` and `ui/public/` (the screens), and
-  `docs/` (Markdown `.md` documentation files only; never write secrets, tokens, or API keys).
+- Change only `spec/` (the app definition), `ui/src/` and `ui/public/` (the screens),
+  `server/` (scheduled jobs under `server/jobs/`, when used),
+  `docs/` (Markdown `.md` documentation files only; never write secrets, tokens, or API keys),
+  and `tests/` (the app's tests, `*.yaml`).
   Do not add npm dependencies, do not edit `ui/package.json`, `ui/build.mjs`, or files outside this repository.
 - **Before changing code**: Read `docs/app.md` (and any related `docs/*.md`) before reading `spec/` or `ui/src/` so you follow the business background, glossary, and constraints that must not be broken.
 - **After changing code**: Update `docs/app.md` automatically with the purpose, business workflow, terms, design constraints, and operational hints (`### 設定値`, `### 外部接続`, `### Webhook`, `### 定期ジョブ`, `### 画面` under `## 運用と設定`, each as `` - `id`: description ``) for any added or changed feature, and remove `<!-- appbase-doc-template -->` once `## 概要と業務の流れ` has real content (required before promoting to production). Ask the requester only 1-2 short questions for facts you cannot infer (such as the business contact or external key rotation steps). Never write secrets, tokens, or passwords in `docs/`.
-- There is no server code. All data access goes through `@appbase/sdk`
+- There is no HTTP server code (scheduled jobs under `server/jobs/` are the only server-side TypeScript). All data access goes through `@appbase/sdk`
   (`createClient()`); permissions, state changes and validation are declared in `spec/`.
   Use commands (spec/commands) for workflow steps such as submit/approve.
 - The app reaches an outside API only through a connection declared in `spec/app.yaml`
@@ -25,8 +27,9 @@ asked for the change is not an engineer. Work only inside this repository.
 - The AppSpec reference at the end of this file is the core: the app, its entities and fields.
   The rest is in separate references in `reference/`: permissions, rules and locks, values worked
   out, expressions, commands, indexes and group summaries, what runs by itself (`on_enter`,
-  notifications, triggers), documents and files, dates and business days, rules on sets without a
-  parent, connections to outside APIs, and the SDK. Read the ones the app needs before writing
+  notifications, triggers), scheduled jobs (`jobs`), documents and files, dates and business days,
+  rules on sets without a parent, connections to outside APIs, webhooks and `send`, screens,
+  full-text search (`search`), and the SDK. Read the ones the app needs before writing
   that part of the spec (almost every app needs the first five). Do not edit them.
 - Keep one entity per file in `spec/entities/` and one command per file in `spec/commands/`,
   so parallel tasks do not edit the same file.
@@ -44,6 +47,12 @@ asked for the change is not an engineer. Work only inside this repository.
   (`viewBox="0 0 64 64"`, a rounded-square background, one bold symbol, 2-3 colors, no text,
   no scripts, no links, no images), ask the requester to choose one, then save it as
   `ui/public/icon.svg` and write `icon: icon.svg` in `spec/app.yaml`.
+- Keep each behavior the requester relies on (a limit, who may or may not do something, a
+  state flow) as a test in `tests/`, one file per behavior, like `tests/example.yaml`: `format: 1`,
+  `users` with their roles, and `steps` (`as`, one operation such as `create`, `command`, `get`
+  or `list`, and `expect` with `status`, `fields`, `message`, `count` or `absent`). Each file
+  starts from empty data. Add or update the test when you change such a behavior. A local
+  AppBase engine runs them with `appbase test <app folder>`.
 - Before finishing, run `cd ui && npm run check` (validates spec/, type-checks and builds
   the UI) and fix every error until it passes.
 - Write files with the Write/Edit tools, not shell heredocs.

@@ -14,7 +14,7 @@
 node "<skill>/scripts/appbase.mjs" stage <アプリのフォルダ> --notes "最初のバージョン"
 ```
 
-- `stage` は、`appbase.json` がある作業コピーでは型チェック後にソース一式（`spec/`・`ui/src/`・`ui/public/`・`server/`・`docs/`）を送信し、クラウド上の隔離ビルダーでビルドと公開前検査を行ってからステージングに出す（ソースはクラウドに保存され、後で `pull` できる。`docs/` があるときは `format: 2` として送信する）。`appbase.json` がない旧作業コピーでは従来どおり手元ビルドを送信し、移行コマンドを案内する。アプリオーナーのいないアプリでは、最初に `stage` または `request` でアプリを確保した人がアプリオーナーになる。
+- `stage` は、`appbase.json` がある作業コピーでは型チェック後にソース一式（`spec/`・`ui/src/`・`ui/public/`・`server/`・`docs/`・`tests/`）を送信し、クラウド上の隔離ビルダーでビルドと公開前検査を行ってからステージングに出す（ソースはクラウドに保存され、後で `pull` できる。`docs/` があるときは `format: 2`、`tests/` があるときは `format: 3` として送信する）。`appbase.json` がない旧作業コピーでは従来どおり手元ビルドを送信し、移行コマンドを案内する。アプリオーナーのいないアプリでは、最初に `stage` または `request` でアプリを確保した人がアプリオーナーになる。
 - **`stage` 時は必ず会話内容から変更内容を要約した `--notes` を付ける。**
 - アプリオーナーはアプリのすべての役割を持つので、そのままステージングを開いて試せる。
 - URL: ステージング `https://staging.<app-host>.<domain>/`、本番 `https://<app-host>.<domain>/`（`<app-host>` は ID の `_` を `-` にしたもの）。
@@ -52,7 +52,7 @@ node "<skill>/scripts/appbase.mjs" pull <アプリID> <展開先フォルダ> [-
 node "<skill>/scripts/appbase.mjs" migrate <アプリのフォルダ>                                                   # 既存の旧作業コピーを検証し appbase.json を追加してクラウドビルドへ移行
 ```
 
-- `pull` はアプリオーナー本人だけが使え、ダウンロード後に SHA-256 を検証して `spec/`・`ui/src/`・`ui/public/`・`server/`・`docs/`（`format: 2` のとき）、ツールチェーン（`ui/package.json`・`ui/tsconfig.json`・`ui/build.mjs`・SDK）、`AGENTS.md`・`reference/` を復元し、`npm install` と git 初期化まで行う。
+- `pull` はアプリオーナー本人だけが使え、ダウンロード後に SHA-256 を検証して `spec/`・`ui/src/`・`ui/public/`・`server/`・`docs/`（`format: 2` 以上）・`tests/`（`format: 3` のとき）、ツールチェーン（`ui/package.json`・`ui/tsconfig.json`・`ui/build.mjs`・SDK）、`AGENTS.md`・`reference/` を復元し、`npm install` と git 初期化まで行う。
 - `migrate` は `ui/package.json` に標準外の npm 依存がないことと `ui/build.mjs` が標準構成であることを確認してから `appbase.json` を作成する。`docs/app.md` がまだない場合は、本番公開前に既存コードから下書きを作るよう案内を出す。
 
 ## 本番に出す・戻す
@@ -60,13 +60,15 @@ node "<skill>/scripts/appbase.mjs" migrate <アプリのフォルダ>           
 **利用者に確かめてから実行する。** `--confirm-production` は、利用者がこの会話で本番に出す・戻すことを明確に頼んだときだけ付ける。
 
 ```sh
-node "<skill>/scripts/appbase.mjs" status <アプリID>                                                                    # 各環境のバージョン・世代、ドキュメント確認結果、止まっている操作
+node "<skill>/scripts/appbase.mjs" status <アプリID>                                                                    # 各環境のバージョン・世代、ドキュメント確認結果、テストの結果、止まっている操作
+node "<skill>/scripts/appbase.mjs" rerun-tests <アプリID>                                                               # ステージングのテストを今のエンジンで流し直す
 node "<skill>/scripts/appbase.mjs" promote <アプリID> --confirm-production --expected-generation <ステージング世代>      # 確認したステージング世代のビルドを本番へ
 node "<skill>/scripts/appbase.mjs" rollback <アプリID> --env prod --confirm-production                                  # 本番を一つ前のバージョンへ
 node "<skill>/scripts/appbase.mjs" rollback <アプリID> --env staging                                                    # ステージングを一つ前のバージョンへ（確認は不要）
 ```
 
 - 本番へ出す前は `status` で `staging.generation` とドキュメント確認（`passes_prod_floor`・概要・注意）を確認して利用者に伝え、明示的な承認のうえで `--expected-generation <ステージング世代>` を指定して `promote` する（確認後に別ビルドが `stage` された場合は `409 staging_changed` で止まる）。
+- `tests/` のあるアプリは、`stage` の後にクラウドでテストが流れる。`status` で結果を確かめ、全部通ってから `promote` する。落ちたテストがあると `422 tests_failed`、結果待ちは `409 tests_pending`、不明は `409 tests_unknown` で止まる（後の 2 つは待つか `rerun-tests`）。本番にあったテストをなくすと `409 tests_removed` で止まり、テストを外すことに利用者が明確に同意したときだけ `--confirm-tests-removed` を付ける。
 - ゲートが有効なセルで `docs/app.md` が未作成・未編集・概要不足のソース付きアプリを `promote` しようとすると `422 doc_required` で止まる。不足項目を確認して AI が `docs/app.md` を補完し、`check` → `stage` → `status` をやり直してから再度 `promote` する。
 - オンラインソース導入前のレガシービルドの昇格と、`rollback` はドキュメント床ゲートの対象外。
 - 新しいビルドを本番に直接出す方法はない。必ずステージングを通る。
@@ -171,5 +173,20 @@ node "<skill>/scripts/appbase.mjs" cancel <操作ID> --app <アプリID> [--conf
 
 ## 管理画面でできること
 
-`https://www.<domain>/` から: 仕様（`docs/app.md`・自動生成仕様・リリース履歴・取得コマンド）、データの閲覧、設定値（properties・運用メモ）、外部の接続（秘密の値・止める・公開停止からの再開・運用メモ）、定期実行（トリガー・ジョブ実行者と運用メモ）、共有と役割（画面ごとのメモ）、利用状況、端末のログインの一覧と取り消し、アクセストークンの発行と取り消し・つながっている AI のアプリの取り消し（「アカウント設定」）。テナントの管理者は組織ページで外部アクセスと外からの読み取り（AI のアプリの取り消しと停止を含む）を決める。
+`https://www.<domain>/` から: 仕様（`docs/app.md`・自動生成仕様・リリース履歴・取得コマンド）、データの閲覧・CSV/JSON 一括エクスポート・一括インポート・ステージングデータの初期化（`staging` のみ）、設定値（properties・運用メモ）、外部の接続（秘密の値・止める・公開停止からの再開・運用メモ）、定期実行（トリガー・ジョブ実行者と運用メモ）、共有と役割（画面ごとのメモ）、利用状況、端末のログインの一覧と取り消し、アクセストークンの発行と取り消し・つながっている AI のアプリの取り消し（「アカウント設定」）。テナントの管理者は組織ページで外部アクセスと外からの読み取り（AI のアプリの取り消しと停止を含む）を決める。
 アプリの環境（staging / prod）ごとに別々に設定する。
+
+## データの一括エクスポート・ステージングの初期化
+
+公開 API からデータ一括エクスポートやステージング初期化を行うには、`--data` を付けてブラウザで権限を承認したトークンを使う（従来の公開用トークンでは 403 で拒否される）。
+
+```sh
+node "<skill>/scripts/appbase.mjs" login-start https://www.<domain> --data
+node "<skill>/scripts/appbase.mjs" login-wait
+node "<skill>/scripts/appbase.mjs" export <アプリID> --entity <エンティティID> --env staging --format csv --out ./export.csv
+node "<skill>/scripts/appbase.mjs" reset-staging <アプリID> --confirm <アプリID> --wait
+```
+
+- 一括エクスポートはキーセットページングで全件を取得する。CSV では表計算ソフトの数式誤実行を防ぐため、先頭が `=` / `+` / `-` / `@` / タブ / 改行の文字列に `'` を前置する（一括インポート時も `'` を自動で外さない）。
+- `reset-staging` は **`staging` 環境専用**で、本番（`prod`）への実行は常に拒否される。完了まで待つ場合は `--wait` を付ける。
+- CSV / JSON の一括インポート（ドライラン検証・分割投入）は、管理画面のアプリ「データ」タブ（またはローカル環境では `appbase import`）で行う。

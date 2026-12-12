@@ -89,8 +89,10 @@ rules:
     both commit on an old count; on the cloud the later one is run again on the new count. A
     write of the same partition is committed one at a time. This holds for the set; a reference
     the rule reads is read without a lock (see [Sets](expressions.md#sets-counting-and-adding-up-records), and `locks`).
-  - More than 500 records in a set refuses the operation (`<名前>が多すぎて規則を確かめられません`).
-    At most 10 sets in one entity's rules.
+  - More than 1000 records in a set refuses the operation with 422
+    (`<名前>が多すぎて規則を確かめられません（1000件まで）`, nothing is saved; same memory and time
+    bound as [Sets](expressions.md#sets-counting-and-adding-up-records)). At most 10 sets in one
+    entity's rules.
 - A rule that cannot be computed (adding `null`, a missing date) does not hold, so its message
   is returned: say how an empty field counts, as in `next.amount == null || next.amount > 0`.
 - At most 20 rules per entity. Publishing does not check existing records against new rules;

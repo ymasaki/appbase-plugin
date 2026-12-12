@@ -28,7 +28,7 @@ an entity's `rules` and `locks`, which stop every write, once per entity under �
 lists what changes for people compared with another version (rights, fields, states, command
 inputs and refusals; changes that give someone more are marked 広がる; a change that may give more without being shown to give less, such as another condition on the state an effect moves a record to, is marked 広がる too). The management
 console's 権限 tab shows the same for each environment, with staging's changes from production
-and who each trigger runs as.
+and who each trigger runs as (the member chosen there, or the app itself for `triggers`).
 
 This document is the core: the app, its entities and their fields, which every app uses. The
 rest is kept in separate references in `reference/` beside it, each small enough to read in one

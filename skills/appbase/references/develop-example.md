@@ -57,16 +57,16 @@ set:
 - 「状態に入ったら必ず起きること」（完了したら設備を稼働に戻す、承認されたら台帳を進める）は、各コマンドの `effects` に書き写さず、エンティティの `on_enter: {done: [ {update: ...} ]}` に1回書く。どのコマンド・効果・作成でその状態に入っても、同じトランザクションで、入れた人の権限で動く。`record` は入ったあとのレコード。書けるのは `update` と `notify`。`on_enter` のある状態へ移す効果は書けない（その状態に入れるコマンドに書く）。コマンドの効果と同じレコードを書くと「2回変更」で止まるので、片方にまとめる。
 - 履歴（`history(id)`）は、すべての変更について操作・人・時刻・状態を残すが、項目の値は `track` に書いた項目（20まで）の前後だけを残す。監査で「いつ・誰が・何から何に変えたか」を問われる、業務の判断に使う項目（金額・数量・期日・担当者・取引先）は、エンティティを作るときから `track` に書く。記録用のエンティティは作らない。例: 経費申請は `track: [amount, spent_on, approver]`、リース契約は `track: [monthly_fee, months, manager, vendor]`、発注は `track: [quantity, unit_price, due_on, supplier]`。件名・メモ・説明文のような項目は通常は入れない。各行に `changes: [{field, name, from, to}]` が付く（`track` に足す前や外していた間のバージョンはその項目を記録していないので、そのバージョンとの間の変更は出ない）。`read` のある項目は見られる人だけに出る。理由などの値でないものは項目か記録用のエンティティに残す。状態を持ち `track` のないエンティティは検査で「注意」が出る（公開は止まらない）。
 - 0.5日単位などの刻みは数の項目の `step: 0.5` で書く（`rules` で `floor` を使って確かめない）。既存の台帳の番号の続きから採番するときは `sequence` に `start: 1201`。
-- 部署の所属者全員などへの通知は、`notify` の `users` に `"data.member.filter(m, m.department == record.department && m.state == 'active').map(m, m.person)"`（集合の末尾の `.map(x, x.利用者の項目)`。通知の宛先だけで書ける。50人まで）。
-- 定期実行（管理画面のトリガー）のコマンドの `requires` に止められた行は「飛ばした」と数え、失敗にならない。時期の条件は今までどおりコマンドの `requires` に書く。トリガーを動かすメンバー本人にも通知は届く。
+- 部署の所属者全員などへの通知は、`notify` の `users` に `"data.member.filter(m, m.department == record.department && m.state == 'active').map(m, m.person)"`（集合の末尾の `.map(x, x.利用者の項目)`。通知の宛先だけで書ける。200人まで）。
+- 定期実行（`spec/app.yaml` の `triggers`）のコマンドの `requires` に止められた行は「飛ばした」と数え、失敗にならない。時期の条件は `triggers` の `where` とあわせてコマンドの `requires` にも書く。`app.yaml` の `triggers` は人ではなくアプリ自身として動くため実行者への通知は届かない（管理画面で作成した旧トリガーで選んだメンバー本人には通知が届く）。
   `creating()`（作るとき）・`!creating()`（変えるとき）・`changed('項目', ...)`（作るときと、挙げた項目が変わる書き込みだけ。状態の変更でも確かめたいときは `'state'` も挙げる。後から廃止された印章が件名の編集を止めないようにする。入力の範囲を確かめる規則（日付は90日以内など）にも付けておくと、関係のない操作（古い記録の返却など）を止めない）。`except: [コマンド, ...]`（取消のコマンドだけ金額を下げられる など）とも併せて書ける。
 - 計算・他レコードの更新・別エンティティへの作成・採番は、commands の `set` の式 / `effects`（`update` / `create`）/ `sequence` で書く（例: AppBase の `examples/inventory` の出庫）。条件は `requires` に `{expr, message}` でも書ける。子レコードに親を入れるときは `record.id`。効果のためだけの許可は `via: command` を付け、画面からの直接編集に使わせない。式の `record`・`target` はいつも変更前、効果の `requires` の `next` が変更後。参照先の値は `record.item.unit_price` のように読め、`record`・`input`・`target`・参照を値に持つ `let` からは `input.employee.department.chief` のように2段までたどれる（`item` と `next` は1段。2段の名前は参照を通して読む上限20で2と数える）。担当者は `user` 型の入力と式で割り当てる。重複禁止はエンティティの `unique`。条件で行き先を変えるときは `to` の候補、効果を飛ばすときは `when`。項目の型 `reference`（`entity:` 必須）で他のレコードを指す。画面で計算して保存させない（サーバーで保証されない）。書き方と上限はマスタの文書の「Expressions」「Effects and sequences」「Limits of a command」に従う。
 - 作成者以外の人（担当者・借り手・承認者）で読める行や操作できる行を絞るときは `rows: {user: <user項目>}`。
 - 人に知らせる（承認待ち・差し戻し・割り当て）は、コマンドの効果 `notify`（`users: [record.applicant]`、`roles: [manager]`、`title`・`body` は文字列の式、`email: true` が既定）。
   文面に書けるのは通知するレコード（`each` なら `item`）の、`read` のない項目・`input`・定数だけ（参照先や `let` は検査で止まる。要る値はレコードに写しておく）。
   受け取るのは、そのレコードを読める人だけで、実行した本人には届かない。画面では `client.notifications.list()`。
-  期日の通知（満了30日前・3日前のリマインド・翌朝の催促）は、管理画面のトリガーで毎日コマンドを動かし、条件に `{{today+30}}` や `eq null`（未通知）を使い、コマンドで通知した日を記録する。
-  これは回り道ではなく、決まった書き方（自動の失効・満了・催促も同じ）。spec には、トリガーが動かすコマンドと、時期が来ていないレコードを止める `requires` を書く。
+  期日の通知（満了30日前・3日前のリマインド・翌朝の催促）は、`spec/app.yaml` の `triggers` で毎日コマンドを動かし、`where: "item.end_on <= addDays(today, 30) && item.notified_on == null"` のように対象を絞って、コマンドで通知した日を記録する（詳細は `reference/automatic.md`）。
+  これは回り道ではなく、決まった書き方（自動の失効・満了・催促も同じ）。spec には `triggers` の宣言と、トリガーが動かすコマンド（時期が来ていないレコードを止める `from`・`requires` 付き）を書く。
 - 領収書・契約書 PDF・スキャンなどは項目の型 `file`（`accept: [pdf]`・`max_size` MB）。画面は `client.files.upload(...)` で送って返った `id` を項目に入れ、ダウンロードは `client.files.url(...)`。
   「3万円以上は添付必須」は `rules` の `next.receipt != null`。URL の文字列項目で代用しない。
 - 見積書・請求書・証明書などの PDF をサーバーで作るときは `spec/templates/<id>.yaml`（`type: pdf`・`entity`・`design`・`data`）と、
@@ -78,7 +78,7 @@ set:
   会社で使っている既存の様式（Word などから書き出した PDF）は `assets: [form.pdf]` に置き、
   `#set page(margin: 0mm, background: image("/assets/form.pdf"))` で背景に敷いて `#place(dx: .., dy: ..)[#data.name]` で値を重ねる（様式の文字の書き換え・入力欄への流し込みはできない）。
   画面で印刷して PDF を添付させない（内容をサーバーが保証できない）。`appbase check` が見本の値で試しに描き、デザインの誤りを行番号つきで返す。
-- 給与システム向け・監査向け・月次集計などの CSV は、`spec/templates/<id>.yaml` に `type: csv`・`entity`・`each`（明細の並びと同じ書き方。1行に1件、500件まで）・
+- 給与システム向け・監査向け・月次集計などの CSV は、`spec/templates/<id>.yaml` に `type: csv`・`entity`・`each`（明細の並びと同じ書き方。1行に1件、1000件まで）・
   `columns: [{header: 社員番号, value: item.employee.emp_no}, ...]`（1〜50列、`item`・`record`・`let` を読む式）・`encoding: utf-8`（BOM つき。既定）か `shift_jis` を書く。
   デザインのファイルは要らない。発行は PDF と同じ `generate` と `via: generate` のコマンドで、`accept: [csv]` の `file` 項目に `result.file` を入れる
   （出力したことがレコードに残る。締めた月だけに絞るのはコマンドの `from`・`requires`）。式として動きうる値（`=`・`+`・`-`・`@` などで始まる文字）には `'` が付く。
@@ -107,7 +107,7 @@ set:
   台帳を利用者の項目で写す回り道（入力で社員を選ばせて本人か確かめる など）はしない。「登録されていません」は `requires` の `let.me != null` で出す。
   範囲の行を実行する人が読めないと「読めない<エンティティ名>があるため判定できません」で止まる（`null` にはならない）ので、本人の行は `rows: {user: person}` などで読めるようにする。
 - 子レコードの件数・合計で判定するときは集合の式（`data.loan.filter(l, l.borrower == input.who && l.state == 'lending').size()`。合計・最小・最大は `.map(l, l.amount).sum()`・`.min()`・`.max()`）。
-  `filter` の最上位の `行の項目 == 値` と状態が読む範囲で、範囲の全件を実行する人が読めないと止まる（500件まで）。等値を `filter` に書くと範囲が狭まり、`map` の中（`.map(l, l.kind == input.kind ? 1 : 0).sum()`）に書くと狭まらない。空の値は、項目が空の行に一致する（数えないなら `input.who == null ? 0 : data.…`）。
+  `filter` の最上位の `行の項目 == 値` と状態が読む範囲で、範囲の全件を実行する人が読めないと止まる（1000件まで）。等値を `filter` に書くと範囲が狭まり、`map` の中（`.map(l, l.kind == input.kind ? 1 : 0).sum()`）に書くと狭まらない。空の値は、項目が空の行に一致する（数えないなら `input.who == null ? 0 : data.…`）。
   実行する人が読めない行も数えるときだけ `all.<エンティティ>`（等値は1つだけで真偽の項目は不可、`.size()` か `.map(…).sum()`・`.min()`・`.max()` で終える。空のキーは実行時に止まるので `K == null ? 0 : all.…` と場合分けする。権限一覧に確認が出る）。
   明細ごとに在庫を減らすなど、条件に合う行それぞれに効果を適用するときは効果の `each`。
   複数のコマンドで同じ計算をするときは `app.yaml` の `functions` に書いて `fn.<名前>(...)` で呼ぶ。

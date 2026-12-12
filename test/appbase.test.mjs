@@ -52,11 +52,13 @@ function server() {
     if (path === '/token' && req.method === 'POST') {
       assert.match(body.secret, /^[0-9a-f]{64}$/);
       state.code = sha(body.secret);
-      return state.approved ? send(200, { token: TOKEN, expires_at: '2099-01-01T00:00:00.000Z', user: 'ann', tenant: 'acme' }) : send(428, { error: { code: 'pending', message: 'まだ承認されていません' } });
+      return state.approved
+        ? send(200, { token: TOKEN, expires_at: '2099-01-01T00:00:00.000Z', user: 'ann', tenant: 'acme', ...(state.tokenScope ? { scope: state.tokenScope } : {}) })
+        : send(428, { error: { code: 'pending', message: 'まだ承認されていません' } });
     }
     if (req.headers.authorization !== `Bearer ${TOKEN}`) return send(401, { error: { code: 'unauthorized', message: 'ログインが必要です' } });
     if (path === '/token' && req.method === 'DELETE') return send(204);
-    if (path === '/me') return send(200, { user: 'ann', name: 'Ann', tenant: 'acme', service: 'https://www.example/', expires_at: '2099-01-01' });
+    if (path === '/me') return send(200, { user: 'ann', name: 'Ann', tenant: 'acme', service: 'https://www.example/', expires_at: '2099-01-01', ...(state.tokenScope ? { scope: state.tokenScope } : {}) });
     if (path === '/apps') {
       if (state.appPages) return send(200, state.appPages[url.searchParams.get('cursor') || '']);
       return send(200, { apps: [{ app: 'demo_app', owner: null, environments: {}, urls: {} }] });
@@ -91,7 +93,8 @@ function server() {
         },
         warnings: state.buildDocWarnings || [],
       } : undefined);
-      return send(200, { candidate_id: candId, build_id: buildId, source_id: sourceId, toolchain: source.toolchain, warnings: state.buildWarnings || [], ...(docCheck ? { doc_check: docCheck } : {}) });
+      const tests = source.tests ? { tests: state.buildTests || { state: 'running' } } : {};
+      return send(200, { candidate_id: candId, build_id: buildId, source_id: sourceId, toolchain: source.toolchain, warnings: state.buildWarnings || [], ...(docCheck ? { doc_check: docCheck } : {}), ...tests });
     }
     if (path === '/apps/demo_app/source' && req.method === 'GET') {
       if (state.sourceOverride) return send(200, state.sourceOverride);
@@ -138,6 +141,10 @@ function server() {
       if (state.statusOverride) return send(200, state.statusOverride);
       return send(200, { app: 'demo_app', environments: { staging: { state: 'maintenance', version: 1 } }, unfinished_operations: state.unfinished ? [{ operation: 'op-1', env: 'staging', action: 'stage', version: 2 }] : [], history: [], urls: {} });
     }
+    if (path === '/apps/demo_app/tests' && req.method === 'POST') {
+      state.lastRerun = body;
+      return send(202, { state: 'running', source_id: body.source_id || 'a'.repeat(64), engine_commit: 'c0ffee' });
+    }
     if (path === '/operations/op-1/resume') return send(state.resumeStatus, state.resumeStatus === 200 ? { published: true, app: 'demo_app', env: 'staging', version: 2, warnings: [] } : undefined);
     if (path === '/apps/demo_app/promote') {
       state.lastPromoteBody = body;
@@ -145,6 +152,53 @@ function server() {
       if (body.confirm_production !== true) return send(428, { error: { code: 'confirmation_required', message: '確認が必要です' } });
       state.promoted++;
       return send(200, { published: true, app: 'demo_app', env: 'prod', version: 1, warnings: [], urls: {} });
+    }
+    const exportMatch = path.match(/^\/apps\/demo_app\/(staging|prod)\/entities\/([^/]+)\/export$/);
+    if (exportMatch && req.method === 'GET') {
+      if (state.tokenScope !== 'deploy_data') return send(403, { error: { code: 'insufficient_scope', message: 'この端末のログインにはデータ操作の許可（scope=deploy_data）がありません' } });
+      const entity = decodeURIComponent(exportMatch[2]);
+      if (state.onExport) return state.onExport({ res, entity, after: url.searchParams.get('after') || '', send });
+      if (entity !== 'expense' && entity.length !== 64) return send(404, { error: { code: 'not_found', message: `${entity} というデータはありません` } });
+      const after = url.searchParams.get('after') || '';
+      const fields = [{ id: 'title', name: '件名', type: 'text' }, { id: 'amount', name: '金額', type: 'number' }];
+      if (!after) {
+        return send(200, {
+          entity, has_states: true, fields,
+          records: [{ id: 'r1', state: 'applied', title: '=SUM(A1)', amount: -10, created_at: '2026-11-01T00:00:00Z', updated_at: '2026-11-01T00:00:00Z' }],
+          next_after: 'r1', has_more: true,
+        });
+      }
+      if (after === 'r1') {
+        return send(200, {
+          entity, has_states: true, fields,
+          records: [{ id: 'r2', state: 'approved', title: '交通費, "新幹線"', amount: 12000, created_at: '2026-11-02T00:00:00Z', updated_at: '2026-11-02T00:00:00Z' }],
+          next_after: null, has_more: false,
+        });
+      }
+      return send(400, { error: { code: 'invalid_request', message: 'bad after' } });
+    }
+    const resetMatch = path.match(/^\/apps\/demo_app\/(staging|prod)\/reset$/);
+    if (resetMatch) {
+      if (state.tokenScope !== 'deploy_data') return send(403, { error: { code: 'insufficient_scope', message: 'この端末のログインにはデータ操作の許可（scope=deploy_data）がありません' } });
+      if (resetMatch[1] !== 'staging') return send(403, { error: { code: 'forbidden', message: 'ステージング環境（staging）以外は初期化できません' } });
+      if (req.method === 'GET') {
+        if (state.onResetGet) state.onResetGet(state);
+        if (state.resetPolls && state.resetStatus?.state === 'requested') {
+          state.resetStatus = { ...state.resetStatus, state: 'purging' };
+        } else if (state.resetPolls && state.resetStatus?.state === 'purging') {
+          state.resetStatus = { available: true, mode: 'async', state: 'done', seq: 1, reset_id: state.resetStatus.reset_id, finished_at: '2026-11-28T00:00:00Z', deleted: { records: 2, history: 3, files: 1 } };
+        }
+        return send(200, state.resetStatus || { available: true, mode: 'async', state: 'idle', seq: 0, reset_id: null, finished_at: null, failed_reason: null, deleted: null });
+      }
+      if (req.method === 'POST') {
+        if (body.confirm !== 'demo_app') return send(400, { error: { code: 'invalid_request', message: 'confirm が違います' } });
+        state.resetRequests ||= [];
+        state.resetRequests.push(body);
+        const seq = Number(body.expected_seq ?? 0) + 1;
+        state.resetStatus = { available: true, mode: 'async', state: 'requested', seq, reset_id: `rst-${seq}`, finished_at: null, failed_reason: null, deleted: null };
+        state.resetPolls = true;
+        return send(200, state.resetStatus);
+      }
     }
     return send(404, { error: { code: 'not_found', message: 'その API はありません' } });
   });
@@ -206,7 +260,7 @@ test('login, create, check, stage, production confirmation and an unknown result
     await fails(['new', join(home, 'bad'), '--id', 'Bad-Id', '--name', 'x'], /アプリ ID は/);
     await cli('new', join(home, 'demo'), '--id', 'demo_app', '--name', 'デモ', '--no-install');
     const app = join(home, 'demo');
-    assert.deepEqual(JSON.parse(readFileSync(join(app, 'appbase.json'), 'utf8')), { toolchain: 'v1' });
+    assert.deepEqual(JSON.parse(readFileSync(join(app, 'appbase.json'), 'utf8')), { toolchain: 'v1', tests_format: 1 });
     // Remove appbase.json in this legacy-path test block to verify pre-migration workspaces keep working.
     rmSync(join(app, 'appbase.json'));
     assert.match(readFileSync(join(app, 'spec/app.yaml'), 'utf8'), /^id: demo_app\nname: "デモ"\n/);
@@ -240,6 +294,11 @@ test('login, create, check, stage, production confirmation and an unknown result
     mkdirSync(join(app, 'ui/dist'), { recursive: true });
     writeFileSync(join(app, 'ui/dist/index.html'), '<!doctype html><title>デモ</title>');
     writeFileSync(join(app, 'ui/dist/app.js'), 'console.log(1)');
+    // A legacy upload carries no tests (#299): with tests/ it stops and points to migrate.
+    const seenBeforeTests = state.seen.length;
+    await fails(['stage', app, '--no-build'], /旧形式のため、tests\/ のテストを公開物に含められません[\s\S]*migrate/);
+    assert.equal(state.seen.length, seenBeforeTests, 'a legacy stage with tests stops before any API call');
+    rmSync(join(app, 'tests'), { recursive: true, force: true });
     await fails(['stage', app, '--no-build'], /ui\/dist\/icon\.svg がありません/);
     writeFileSync(join(app, 'ui/dist/icon.svg'), readFileSync(join(app, 'ui/public/icon.svg')));
     // Templates go with the spec: YAML and the design as text, images in base64, nothing else.
@@ -606,7 +665,9 @@ test('cloud source builds: stage with appbase.json, migrate, and pull', async ()
     assert.match(staged.stdout, /公開しました: demo_app ステージング 版 1/);
     assert.doesNotMatch(staged.stdout, /旧形式/);
     const cand = state.staged[0].candidate;
-    assert.equal(cand.source.format, 2);
+    // The template's example test makes it format 3 (docs and tests).
+    assert.equal(cand.source.format, 3);
+    assert.ok('example.yaml' in cand.source.tests);
     assert.equal(cand.source.toolchain, 'v1');
     assert.ok('main.tsx' in cand.source.ui_src);
     assert.ok('index.html' in cand.source.ui_public);
@@ -638,7 +699,8 @@ test('cloud source builds: stage with appbase.json, migrate, and pull', async ()
     const pulled = join(home, 'restored');
     const pullOut = (await cli('pull', 'demo_app', pulled, '--env', 'staging', '--no-install')).stdout;
     assert.match(pullOut, /取得しました: .*demo_app ステージング バージョン 1、toolchain: v1/);
-    assert.deepEqual(JSON.parse(readFileSync(join(pulled, 'appbase.json'), 'utf8')), { toolchain: 'v1' });
+    assert.deepEqual(JSON.parse(readFileSync(join(pulled, 'appbase.json'), 'utf8')), { toolchain: 'v1', tests_format: 1 });
+    assert.ok(existsSync(join(pulled, 'tests/example.yaml')));
     assert.equal(readFileSync(join(pulled, 'server/jobs/sync.ts'), 'utf8'), 'export default async function() { return {}; }\n');
     assert.ok(existsSync(join(pulled, 'ui/package.json')));
     assert.ok(existsSync(join(pulled, 'ui/build.mjs')));
@@ -714,7 +776,8 @@ cpSync("public", "dist", { recursive: true });
     writeFileSync(buildPath, exactLegacyBuild);
     const migrated = (await cli('migrate', legacy)).stdout;
     assert.match(migrated, /オンラインソースビルド（toolchain: v1）へ移行しました/);
-    assert.deepEqual(JSON.parse(readFileSync(join(legacy, 'appbase.json'), 'utf8')), { toolchain: 'v1' });
+    // The folder has the template's tests/, so appbase.json says so.
+    assert.deepEqual(JSON.parse(readFileSync(join(legacy, 'appbase.json'), 'utf8')), { toolchain: 'v1', tests_format: 1 });
     assert.equal(readFileSync(buildPath, 'utf8').trim(), origBuild.trim(), 'exact legacy build.mjs upgraded to current standard');
 
     // Source-mode stage must refuse a symlinked ui/ directory before collecting or uploading anything.
@@ -726,6 +789,118 @@ cpSync("public", "dist", { recursive: true });
     const seenBeforeLink = state.seen.length;
     await fails(['stage', linked, '--no-typecheck'], /ui は実際のフォルダである必要があります/);
     assert.equal(state.seen.length, seenBeforeLink, 'symlinked ui/ must fail before any API call');
+
+    // Data export and staging reset (#263): scope=deploy_data, local guards, paginated CSV/JSON, and async wait.
+    await fails(['export', 'demo_app', '--entity', 'expense'], /scope=deploy_data[\s\S]*login .* --data/);
+    await fails(['reset-staging', 'demo_app'], /--confirm demo_app/);
+    const seenBeforeWrongConfirm = state.seen.length;
+    await fails(['reset-staging', 'demo_app', '--confirm', 'wrong'], /--confirm demo_app/);
+    await fails(['reset-staging', 'demo_app', '--env', 'prod', '--confirm', 'demo_app'], /本番環境（prod）のデータは初期化できません/);
+    assert.equal(state.seen.length, seenBeforeWrongConfirm, 'wrong confirm or prod must fail before any HTTP call');
+    await fails(['reset-staging', 'demo_app', '--confirm', 'demo_app'], /scope=deploy_data[\s\S]*login .* --data/);
+
+    const dataStart = await cli('login-start', site, '--data');
+    assert.ok(dataStart.stdout.includes(`${site}/deploy-login?code=`) && dataStart.stdout.includes('&scope=deploy_data'));
+    assert.match(dataStart.stdout, /データの一括エクスポートとステージング初期化/);
+    state.tokenScope = 'deploy_data';
+    state.approved = true;
+    const dataWait = await cli('login-wait');
+    assert.match(dataWait.stdout, /範囲: 公開＋データ操作/);
+    assert.match((await cli('whoami')).stdout, /範囲: 公開＋データ操作/);
+
+    const exportedJsonPath = join(home, 'out.json');
+    const jsonOut = (await cli('export', 'demo_app', '--entity', 'expense', '--env', 'staging', '--format', 'json', '--out', exportedJsonPath)).stdout;
+    assert.match(jsonOut, /2 件/);
+    const parsedJson = JSON.parse(readFileSync(exportedJsonPath, 'utf8'));
+    assert.equal(parsedJson.length, 2);
+    assert.deepEqual(parsedJson.map((r) => r.id), ['r1', 'r2']);
+
+    const exportedCsvPath = join(home, 'out.csv');
+    await cli('export', 'demo_app', '--entity', 'expense', '--env', 'prod', '--format', 'csv', '--out', exportedCsvPath);
+    const rawCsv = readFileSync(exportedCsvPath, 'utf8');
+    assert.ok(rawCsv.startsWith('\uFEFFid,state,title,amount,created_at,updated_at\r\n'), rawCsv);
+    assert.ok(rawCsv.includes("r1,applied,'=SUM(A1),-10,"), 'OWASP string formula guarded and negative number untouched');
+    assert.ok(rawCsv.includes('r2,approved,"交通費, ""新幹線""",12000,'), 'comma and quotes RFC 4180 escaped');
+
+    const resetDone = await run(process.execPath, [script, 'reset-staging', 'demo_app', '--confirm', 'demo_app', '--wait'], {
+      env: { ...env, APPBASE_POLL_MS: '20' },
+      cwd: home,
+    });
+    assert.match(resetDone.stdout, /初期化を受け付けました/);
+    assert.match(resetDone.stdout, /初期化が完了しました: demo_app/);
+    assert.match(resetDone.stdout, /レコード 2 件、履歴 3 件、ファイル 1 件/);
+    assert.equal(state.resetRequests.length, 1);
+    assert.equal(state.resetRequests[0].confirm, 'demo_app');
+    assert.equal(state.resetRequests[0].expected_seq, 0);
+
+    // Waiting fails explicitly if a newer reset_id overtakes the polling target (F10).
+    state.onResetGet = (s) => {
+      s.resetPolls = false;
+      s.resetStatus = { available: true, mode: 'async', state: 'done', seq: 9, reset_id: 'rst-other', finished_at: '2026-11-28T00:05:00Z', failed_reason: null, deleted: { records: 0, history: 0, files: 0 } };
+    };
+    await fails(
+      ['reset-staging', 'demo_app', '--confirm', 'demo_app', '--wait'],
+      /別のステージング初期化が開始されたため/,
+    );
+    state.onResetGet = null;
+
+    // R883 F1: invalid JSON body on /export fails explicitly without writing an incomplete file.
+    const badJsonOut = join(home, 'bad-json.json');
+    state.onExport = ({ res }) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{broken'); };
+    await fails(['export', 'demo_app', '--entity', 'expense', '--out', badJsonOut], /エクスポート応答の形式が正しくありません/);
+    assert.equal(existsSync(badJsonOut), false);
+
+    // R883 F3: raw JSON with unsafe integer aborts, while string containing the same digits succeeds.
+    const unsafeIntOut = join(home, 'unsafe-int.json');
+    state.onExport = ({ res }) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"entity":"expense","has_states":true,"fields":[{"id":"title","type":"text"},{"id":"amount","type":"number"}],"records":[{"id":"r1","title":"ok","amount":9007199254740993}],"next_after":null,"has_more":false}');
+    };
+    await fails(['export', 'demo_app', '--entity', 'expense', '--out', unsafeIntOut], /JavaScript で正確に扱えない大きな整数（9007199254740993）/);
+    assert.equal(existsSync(unsafeIntOut), false);
+
+    const safeStrOut = join(home, 'safe-str.json');
+    state.onExport = ({ res }) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"entity":"expense","has_states":true,"fields":[{"id":"title","type":"text"},{"id":"amount","type":"number"}],"records":[{"id":"r1","title":"9007199254740993","amount":100}],"next_after":null,"has_more":false}');
+    };
+    await cli('export', 'demo_app', '--entity', 'expense', '--out', safeStrOut);
+    assert.equal(JSON.parse(readFileSync(safeStrOut, 'utf8'))[0].title, '9007199254740993');
+
+    // R900 F2 + F3: float/scientific notation beyond safe int (`9007199254740993.0`, `9007199254740993e0`),
+    // non-finite (`1e400`), and malformed record entries (`[null]`) abort explicitly without writing files.
+    for (const [tag, body, pattern] of [
+      ['unsafe-float', '{"entity":"expense","has_states":true,"fields":[{"id":"amount","type":"number"}],"records":[{"id":"r1","amount":9007199254740993.0}],"next_after":null,"has_more":false}', /JavaScript で正確に扱えない大きな整数（9007199254740993\.0）/],
+      ['unsafe-sci', '{"entity":"expense","has_states":true,"fields":[{"id":"amount","type":"number"}],"records":[{"id":"r1","amount":9007199254740993e0}],"next_after":null,"has_more":false}', /JavaScript で正確に扱えない大きな整数（9007199254740993e0）/],
+      ['nonfinite', '{"entity":"expense","has_states":true,"fields":[{"id":"amount","type":"number"}],"records":[{"id":"r1","amount":1e400}],"next_after":null,"has_more":false}', /JavaScript で扱えない数値（1e400）/],
+      ['null-record', '{"entity":"expense","has_states":true,"fields":[{"id":"amount","type":"number"}],"records":[null],"next_after":null,"has_more":false}', /エクスポート応答の形式が正しくありません/],
+    ]) {
+      const outPath = join(home, `bad-${tag}.json`);
+      state.onExport = ({ res }) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(body); };
+      await fails(['export', 'demo_app', '--entity', 'expense', '--out', outPath], pattern);
+      assert.equal(existsSync(outPath), false);
+    }
+    state.onExport = null;
+
+    // R883 F5: 64-char entity ID is accepted while 65-char entity ID is refused locally.
+    const maxEntity = 'e'.repeat(64);
+    const maxOut = join(home, 'max-entity.json');
+    await cli('export', 'demo_app', '--entity', maxEntity, '--out', maxOut);
+    assert.equal(JSON.parse(readFileSync(maxOut, 'utf8')).length, 2);
+    await fails(['export', 'demo_app', '--entity', 'e'.repeat(65)], /エンティティ ID/);
+
+    // R883 F6: timeout during --wait prints target reset_id and read-only status path instead of prompting retry.
+    state.onResetGet = (s) => {
+      s.resetPolls = false;
+      s.resetStatus = { available: true, mode: 'async', state: 'restoring', stage: 'files_reclaim', seq: 10, reset_id: 'rst-timeout', finished_at: null, failed_reason: null, deleted: null };
+    };
+    const seenBeforeTimeout = state.seen.length;
+    await fails(
+      ['reset-staging', 'demo_app', '--confirm', 'demo_app', '--wait', '--timeout', '0.05'],
+      /reset_id: rst-timeout[\s\S]*restoring \/ files_reclaim[\s\S]*GET \/_deploy\/v1\/apps\/demo_app\/staging\/reset/,
+    );
+    assert.ok(state.seen.slice(seenBeforeTimeout).every((line) => !line.startsWith('POST /_deploy/v1/apps/demo_app/staging/reset')));
+    state.onResetGet = null;
   } finally {
     srv.close();
     rmSync(home, { recursive: true, force: true });
@@ -748,6 +923,8 @@ test('app docs: template, check, stage format 1/2, status, promote gate, pull, m
     // 1. new creates docs/app.md with template marker & expanded name (including $&, $1, __SPEC_REFERENCE__).
     const app = join(home, 'docapp');
     await cli('new', app, '--id', 'demo_app', '--name', '$& $1 __SPEC_REFERENCE__', '--no-install');
+    // Formats 1 and 2 are about docs only: the template's example test is taken out here.
+    rmSync(join(app, 'tests'), { recursive: true });
     const initDoc = readFileSync(join(app, 'docs/app.md'), 'utf8');
     assert.match(initDoc, /^<!-- appbase-doc-template -->\n# \$& \$1 __SPEC_REFERENCE__\n/);
     assert.match(readFileSync(join(app, 'AGENTS.md'), 'utf8'), /`docs\/` \(Markdown `\.md` documentation files only/);
@@ -846,6 +1023,7 @@ test('app docs: template, check, stage format 1/2, status, promote gate, pull, m
     // format=1 when docs/ is absent.
     const appNoDoc = join(home, 'nodoc');
     await cli('new', appNoDoc, '--id', 'demo_app', '--name', '文書なし', '--no-install');
+    rmSync(join(appNoDoc, 'tests'), { recursive: true });
     rmSync(join(appNoDoc, 'docs'), { recursive: true, force: true });
     writeFileSync(join(appNoDoc, 'spec/app.yaml'), readFileSync(join(appNoDoc, 'spec/app.yaml'), 'utf8') + 'icon: icon.svg\n');
     writeFileSync(join(appNoDoc, 'ui/public/icon.svg'), '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"/>');
@@ -946,7 +1124,10 @@ test('app docs: template, check, stage format 1/2, status, promote gate, pull, m
       await fails(['pull', 'demo_app', join(home, `bad-${Math.random().toString(36).slice(2)}`), '--no-install'], pattern);
       delete state.sourceOverride;
     };
-    await badRawPull({ format: 3, toolchain: 'v1', spec: {}, ui_src: {}, ui_public: {} }, /形式またはツールチェーンがこのプラグインと一致しません/);
+    await badRawPull({ format: 4, toolchain: 'v1', spec: {}, ui_src: {}, ui_public: {} }, /形式またはツールチェーンがこのプラグインと一致しません/);
+    await badRawPull({ format: 3, toolchain: 'v1', spec: {}, ui_src: {}, ui_public: {} }, /format=3/);
+    await badRawPull({ format: 2, toolchain: 'v1', spec: {}, ui_src: {}, ui_public: {}, docs: { 'app.md': '# x' }, tests: { 'a.yaml': 'x' } }, /format=2/);
+    await badRawPull({ format: 3, toolchain: 'v1', spec: {}, ui_src: {}, ui_public: {}, tests: { '../a.yaml': 'x' } }, /不正なテスト/);
     await badRawPull({ format: 1, toolchain: 'v1', spec: {}, ui_src: {}, ui_public: {}, docs: { 'app.md': '# x' } }, /format=1 に docs が含まれています/);
     await badRawPull({ format: 2, toolchain: 'v1', spec: {}, ui_src: {}, ui_public: {} }, /format=2 に docs がありません/);
     await badRawPull({ format: 2, toolchain: 'v1', spec: {}, ui_src: {}, ui_public: {}, docs: { 'notes.txt': 'x' } }, /不正なドキュメント/);
@@ -971,5 +1152,177 @@ test('app docs: template, check, stage format 1/2, status, promote gate, pull, m
   } finally {
     srv.close();
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('app tests: tests/ in check, builds, status, promote, rerun and appbase.json', async () => {
+  const { srv, state, site } = await server();
+  const home = mkdtempSync(join(tmpdir(), 'appbase-tests-'));
+  const env = { ...process.env, APPBASE_CONFIG_DIR: join(home, 'config'), APPBASE_ALLOW_HTTP: '1' };
+  const cli = (...args) => run(process.execPath, [script, ...args], { env, cwd: home });
+  const fails = async (args, pattern) => {
+    await assert.rejects(cli(...args), (e) => { assert.match(e.stderr, pattern); return true; });
+  };
+  try {
+    state.approved = true;
+    await cli('login-start', site);
+    await cli('login-wait');
+    const app = join(home, 'tested');
+    await cli('new', app, '--id', 'demo_app', '--name', 'テストあり', '--no-install');
+    writeFileSync(join(app, 'spec/app.yaml'), readFileSync(join(app, 'spec/app.yaml'), 'utf8') + 'icon: icon.svg\n');
+    writeFileSync(join(app, 'ui/public/icon.svg'), '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"/>');
+    // Only tests/*.yaml directly in tests/, not _ or . files, nor other files.
+    writeFileSync(join(app, 'tests/limit.yaml'), 'format: 1\nsteps: []\n');
+    writeFileSync(join(app, 'tests/_shared.yaml'), 'format: 1\n');
+    writeFileSync(join(app, 'tests/notes.md'), '# memo');
+
+    // check sends the tests and shows the redacted results; a failed test fails the check.
+    const report = {
+      format: 1, today: '2026-12-03', ran_at: '2026-12-03T00:00:00Z',
+      files: [{ file: 'example.yaml', result: 'passed', passed: 1, failed: 0, unknown: 0 }, { file: 'limit.yaml', result: 'failed', passed: 1, failed: 1, unknown: 0 }],
+      failures: [{ file: 'limit.yaml', step: 2, check: 'status', expected_status: 422, actual_status: 201 }],
+      unknown: [],
+    };
+    state.checkOverride = (b) => ({ ok: true, app: 'demo_app', errors: [], warnings: [], rights: { findings: [] }, rights_text: '',
+      ...(b.tests ? { tests: { state: 'done', engine_commit: 'c0ffee', passed: 1, failed: 1, unknown: 0, report } } : {}) });
+    await assert.rejects(cli('check', app, '--spec-only'), (e) => {
+      assert.match(e.stdout, /テスト（2 ファイル）: 通過 1 \/ 失敗 1 \/ 不明 0/);
+      assert.match(e.stdout, /NG tests\/limit\.yaml 手順 2: status（期待 422 \/ 実際 201）/);
+      assert.match(e.stderr, /テストが失敗しました/);
+      return true;
+    });
+    assert.deepEqual(Object.keys(state.lastCheck.tests), ['example.yaml', 'limit.yaml']);
+
+    // Tests that do not fit the request are left to the build.
+    writeFileSync(join(app, 'tests/big.yaml'), 'format: 1\n# ' + 'x'.repeat(61 * 1024) + '\n');
+    const big = (await cli('check', app, '--spec-only')).stdout;
+    assert.match(big, /check ではテストを流しません/);
+    assert.equal(state.lastCheck.tests, undefined);
+    rmSync(join(app, 'tests/big.yaml'));
+    delete state.checkOverride;
+
+    // Refused locally, before anything is sent.
+    const seen = state.seen.length;
+    writeFileSync(join(app, 'tests/bad name.yaml'), 'format: 1\n');
+    await fails(['check', app, '--spec-only'], /tests\/bad name\.yaml の名前に使えない文字/);
+    rmSync(join(app, 'tests/bad name.yaml'));
+    writeFileSync(join(app, 'tests/huge.yaml'), 'x'.repeat(1024 * 1024 + 1));
+    await fails(['stage', app, '--no-typecheck'], /tests\/ の合計が上限（1 MiB）を超えています（tests\/huge\.yaml/);
+    rmSync(join(app, 'tests/huge.yaml'));
+    for (let i = 0; i < 200; i++) writeFileSync(join(app, `tests/t${String(i).padStart(3, '0')}.yaml`), 'format: 1\n');
+    await fails(['check', app, '--spec-only'], /上限（200 ファイル）を超えています/);
+    for (let i = 0; i < 200; i++) rmSync(join(app, `tests/t${String(i).padStart(3, '0')}.yaml`));
+    assert.equal(state.seen.length, seen, 'invalid tests/ must fail before any API call');
+
+    // stage sends format 3 with the tests and says they run.
+    const staged = (await cli('stage', app, '--no-typecheck')).stdout;
+    assert.match(staged, /テストをクラウドで実行中です/);
+    const source = state.staged.at(-1).candidate.source;
+    assert.equal(source.format, 3);
+    assert.deepEqual(Object.keys(source.tests).sort(), ['example.yaml', 'limit.yaml']);
+
+    // A folder with tests gets tests_format; an unknown value is refused.
+    const cfgPath = join(app, 'appbase.json');
+    writeFileSync(cfgPath, JSON.stringify({ toolchain: 'v1' }));
+    await cli('check', app, '--spec-only');
+    assert.deepEqual(JSON.parse(readFileSync(cfgPath, 'utf8')), { toolchain: 'v1', tests_format: 1 });
+    writeFileSync(cfgPath, JSON.stringify({ toolchain: 'v1', tests_format: 2 }));
+    await fails(['stage', app, '--no-typecheck'], /tests_format（2）にこのプラグインは対応していません/);
+    writeFileSync(cfgPath, JSON.stringify({ toolchain: 'v1', tests_format: 1 }));
+
+    // pull restores tests/.
+    const pulled = join(home, 'pulled');
+    await cli('pull', 'demo_app', pulled, '--env', 'staging', '--no-install');
+    assert.equal(readFileSync(join(pulled, 'tests/limit.yaml'), 'utf8'), 'format: 1\nsteps: []\n');
+    assert.ok(!existsSync(join(pulled, 'tests/_shared.yaml')));
+
+    // status shows the results and whether production may take staging.
+    state.statusOverride = {
+      app: 'demo_app', environments: { staging: { state: 'active', version: 1, generation: 'g1' } }, unfinished_operations: [], urls: {},
+      tests: { engine_commit: 'c0ffee', prod_has_tests: true,
+        staging: { source_id: 'a'.repeat(64), has_tests: true, state: 'done', result: 'failed', engine_commit: 'c0ffee', ran_at: '2026-12-03T00:00:00Z', passed: 1, failed: 1, unknown: 0, report },
+        promote: { allowed: false, code: 'tests_failed', message: 'テストが失敗しています' } },
+    };
+    const st = (await cli('status', 'demo_app')).stdout;
+    assert.match(st, /テスト（ステージング）: 失敗（通過 1 \/ 失敗 1 \/ 不明 0/);
+    assert.match(st, /本番への公開（テストの条件）: 止まります（tests_failed）: テストが失敗しています/);
+    state.statusOverride.tests.staging = { source_id: 'a'.repeat(64), has_tests: true, state: 'pending', result: null, passed: 0, failed: 0, unknown: 0, report: null };
+    state.statusOverride.tests.promote = { allowed: false, code: 'tests_pending', message: null };
+    const pending = (await cli('status', 'demo_app')).stdout;
+    assert.match(pending, /結果待ち/);
+    assert.match(pending, /appbase\.mjs rerun-tests demo_app/);
+    delete state.statusOverride.tests;
+    assert.doesNotMatch((await cli('status', 'demo_app')).stdout, /テスト/);
+    delete state.statusOverride;
+
+    // promote: each refusal is explained; removing tests needs the explicit flag.
+    state.promoteStatus = 422;
+    state.promoteBody = { error: { code: 'tests_failed', message: 'テストが失敗しています', details: report } };
+    await assert.rejects(cli('promote', 'demo_app', '--confirm-production'), (e) => {
+      assert.match(e.stdout, /NG tests\/limit\.yaml 手順 2/);
+      assert.match(e.stderr, /業務の言葉で確かめ/);
+      return true;
+    });
+    for (const [code, pattern] of [['tests_pending', /rerun-tests/], ['tests_unknown', /結果が不明/], ['tests_removed', /--confirm-tests-removed/]]) {
+      state.promoteStatus = 409;
+      state.promoteBody = { error: { code, message: code } };
+      await fails(['promote', 'demo_app', '--confirm-production'], pattern);
+      assert.equal(state.lastPromoteBody.confirm_tests_removed, undefined);
+    }
+    state.promoteStatus = 200;
+    delete state.promoteBody;
+    await cli('promote', 'demo_app', '--confirm-production', '--confirm-tests-removed');
+    assert.equal(state.lastPromoteBody.confirm_tests_removed, true);
+
+    // rerun-tests: staging's source, or a given one.
+    assert.match((await cli('rerun-tests', 'demo_app')).stdout, /テストを流し直しています/);
+    assert.deepEqual(state.lastRerun, {});
+    await cli('rerun-tests', 'demo_app', '--source', 'b'.repeat(64));
+    assert.deepEqual(state.lastRerun, { source_id: 'b'.repeat(64) });
+    await fails(['rerun-tests', 'demo_app', '--source', 'xyz'], /--source はソース ID/);
+  } finally {
+    srv.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('knowledge push preserves UTF-8 content, size and digest on both upload paths', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'kb-push-')));
+  const requests = [];
+  const srv = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    requests.push({ path: req.url, body: JSON.parse(Buffer.concat(chunks).toString()) });
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ status: 'unchanged', doc_id: 'sample', rev: 1 }));
+  });
+  try {
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const site = 'http://127.0.0.1:' + srv.address().port;
+    writeFileSync(join(dir, 'knowledge.json'), JSON.stringify({ default_site: site, sites: { [site]: { token: TOKEN } } }));
+    const push = (data) => {
+      const file = join(dir, 'local.md');
+      writeFileSync(file, data);
+      return run(process.execPath, [join(plugin, 'skills/appbase/scripts/appbase-kb.mjs'), 'push', file, 'team/remote.md'],
+        { env: { ...process.env, APPBASE_CONFIG_DIR: dir, APPBASE_SITE: site } });
+    };
+    await push('\uFEFF文書');
+    assert.equal(requests.pop().body.content, '文書');
+    for (const data of [Buffer.alloc(48 * 1024, 34), Buffer.from('文書'.repeat(16_384))]) {
+      await push(data);
+      const { path, body } = requests.pop();
+      assert.ok(path.endsWith('/uploads'));
+      assert.equal(body.content_sha256, sha(data));
+      assert.equal(body.size_bytes, data.length);
+    }
+    for (const [invalid, error] of [[0xff, /UTF-8/], [0, /NUL/]]) {
+      const bytes = Buffer.alloc(50 * 1024, 97);
+      bytes[bytes.length - 1] = invalid;
+      await assert.rejects(push(bytes), error);
+    }
+    assert.deepEqual(requests, []);
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
   }
 });

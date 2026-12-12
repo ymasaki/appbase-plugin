@@ -1,7 +1,7 @@
 {
   "name": "appbase",
   "displayName": "AppBase",
-  "version": "0.13.0",
+  "version": "0.15.3",
   "description": "Build AppBase apps (AppSpec + React) and publish them to an AppBase cloud from Claude Code: staging, production and rollback through the developer deploy API.",
   "author": {
     "name": "ymasaki",

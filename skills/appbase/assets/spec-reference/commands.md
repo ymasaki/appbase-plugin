@@ -139,7 +139,11 @@ effects:
 - All the effect rules hold for every record: the runner's rights, field limits, `requires`,
   history, one transaction (if one fails, nothing is saved). The same record may not be changed
   twice, so when two lines may name the same product, prevent it with `unique: [[order, product]]`.
-- At most 100 records for all `each` of a command together; more fails and saves nothing.
+- At most 100 records for all `each` of a command together (kept at 100 to bound transaction
+  writes alongside indexes and `on_enter`, see
+  [Limits of indexes and reads](summaries.md#limits-of-indexes-and-reads); use `jobs` beyond 100;
+  range reading before `where` follows the 1,000-record set limit); more refuses the command with
+  422 and saves nothing.
   The records are seen as before the command, and all that `of`, `key` and `states` pick must be readable
   by the runner, before `where` narrows them ([Records a reader cannot read](permissions.md#records-a-reader-cannot-read)).
 

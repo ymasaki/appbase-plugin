@@ -167,9 +167,11 @@ requires:
 - **The range**: the top-level `&&` terms `x.<stored field> == <value not reading x>` and
   `x.state == 'a'` (or `in [...]`) pick the records read; the whole condition is then checked on
   each. `==` is as everywhere, so an empty value picks the records whose field is empty: write
-  `input.who == null ? 0 : data.loan...` to count nothing for it. More than 500 records in the
-  range refuses the operation (`…が多すぎて数えられません（500件まで）`), however few the rest of the
-  condition keeps. An equality in the `filter` narrows the range; the same condition in the `map` does not:
+  `input.who == null ? 0 : data.loan...` to count nothing for it. More than 1000 records in the
+  range refuses the operation with 422 (`…が多すぎて数えられません（1000件まで）`, nothing is saved),
+  however few the rest of the condition keeps; the cap bounds memory and transaction time while
+  giving headroom for ~300-person workspaces (use `jobs` or narrower keys beyond it). An equality
+  in the `filter` narrows the range; the same condition in the `map` does not:
 
   ```yaml
   n: "data.entry.filter(e, e.project == record.id).map(e, e.kind == input.kind ? 1 : 0).sum()"   # range: the project's entries

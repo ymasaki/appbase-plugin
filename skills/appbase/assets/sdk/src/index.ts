@@ -189,7 +189,144 @@ function retryDelay(method: string, status: number, json: { error?: unknown; rea
   return Math.min(Math.round(500 * 2 ** attempt * (1 + Math.random() * 0.25)), RETRY_MAX_WAIT_MS);
 }
 
+// --- When the session ends (docs/design/native-login/session-lifetime.md, #319) ------------------------------
+// A session lasts an hour without activity and twelve hours from typing the password. Only the
+// person's own activity moves the hour; an expired session is signed in again in a small window,
+// so this page and what was typed into it stay as they are.
+
+/** The person this page has seen through `me()`: compared after signing in again, so the page reloads when someone else did. */
+let knownUser: string | undefined;
+function remember<T>(me: T, user: unknown): T {
+  if (typeof user === "string" && user) knownUser = user;
+  return me;
+}
+const ACTIVITY_EVERY_MS = 5 * 60_000;
+let lastActivity = Number.NEGATIVE_INFINITY;
+let watching = false;
+
+/** Tells the server, at most every five minutes, that the person is acting on this page. */
+function watchActivity(): void {
+  if (watching || transport || typeof document === "undefined" || typeof document.addEventListener !== "function") return;
+  watching = true;
+  const report = () => {
+    const now = Date.now();
+    if (now - lastActivity < ACTIVITY_EVERY_MS) return;
+    lastActivity = now;
+    void fetch(new URL("api/me", base()), { credentials: "same-origin", headers: { "X-AppBase-Activity": "1" } }).catch(() => undefined);
+  };
+  for (const type of ["pointerdown", "keydown", "wheel"]) document.addEventListener(type, report, { capture: true, passive: true });
+}
+
+let reconnectNotice: HTMLDialogElement | undefined;
+function hideReconnect(): void {
+  reconnectNotice?.remove();
+  reconnectNotice = undefined;
+}
+/** A notice that keeps the page as it is: what was typed is not saved yet, and how to go on. */
+function showReconnect(failed: boolean, again: () => void, close: () => void): void {
+  hideReconnect();
+  if (typeof document === "undefined" || !document.body) return close();
+  const notice = document.createElement("dialog");
+  notice.id = "appbase-signin-notice";
+  notice.open = true;
+  notice.setAttribute("role", "alert");
+  Object.assign(notice.style, {
+    position: "fixed", top: "16px", left: "16px", right: "16px", bottom: "auto",
+    margin: "0 auto", width: "calc(100% - 32px)", maxWidth: "32rem", boxSizing: "border-box", zIndex: "2147483647",
+  });
+  const message = document.createElement("p");
+  message.textContent = failed
+    ? "ログインできませんでした。入力した内容はまだ保存されていません。"
+    : "ログインの有効期限が切れました。入力した内容はまだ保存されていません。";
+  const retry = document.createElement("button");
+  retry.type = "button";
+  retry.textContent = "ログインし直す";
+  retry.addEventListener("click", again);
+  const dismiss = document.createElement("button");
+  dismiss.type = "button";
+  dismiss.textContent = "閉じる";
+  dismiss.addEventListener("click", close);
+  notice.append(message, retry, dismiss);
+  document.body.append(notice);
+  reconnectNotice = notice;
+}
+
+/** Who is signed in on this host now: their id, "" when the answer names none, or undefined. */
+async function signedIn(): Promise<string | undefined> {
+  try {
+    const res = await fetch(new URL("api/me", base()), { credentials: "same-origin" });
+    if (!res.ok) return undefined;
+    const me = await res.json().catch(() => ({}));
+    return typeof me.user === "string" ? me.user : typeof me.user_id === "string" ? me.user_id : "";
+  } catch {
+    return undefined;
+  }
+}
+
+/** The sign-in screens' own paths: a window still on one of them has not finished. */
+const SIGNIN_PATH = /^\/(?:auth\/|login(?:\/|$)|api\/)/;
+let reconnecting: Promise<string | undefined> | undefined;
+
+/**
+ * Signs in again in a small window and resolves with who is signed in afterwards, or undefined
+ * when the person gave up. Done only once the window is back on this host outside the sign-in
+ * screens and this page's own `me` answers. Every caller waiting meanwhile shares one window.
+ */
+function reconnect(loginUrl: string): Promise<string | undefined> {
+  reconnecting ??= new Promise<string | undefined>((resolve) => {
+    let popup: Window | null = null;
+    let timer: ReturnType<typeof setInterval> | undefined;
+    // Checks of `me` that failed after the window came back: a few more, then it is given up.
+    let misses = 0;
+    let busy = false;
+    const done = (user: string | undefined) => {
+      if (timer !== undefined) clearInterval(timer);
+      timer = undefined;
+      hideReconnect();
+      try { popup?.close(); } catch { /* already gone */ }
+      resolve(user);
+    };
+    const offer = (failed: boolean) => showReconnect(failed, open, () => done(undefined));
+    const look = async () => {
+      if (busy) return;
+      busy = true;
+      try {
+        if (!popup || popup.closed) {
+          clearInterval(timer);
+          timer = undefined;
+          const user = await signedIn();
+          return user === undefined ? offer(true) : done(user);
+        }
+        let here = "";
+        try {
+          if (popup.location.origin === location.origin && !SIGNIN_PATH.test(popup.location.pathname)) here = popup.location.href;
+        } catch { /* still on the central sign-in host */ }
+        if (!here) return;
+        const user = await signedIn();
+        if (user !== undefined) return done(user);
+        if (++misses < 3) return;
+        clearInterval(timer);
+        timer = undefined;
+        try { popup.close(); } catch { /* already gone */ }
+        offer(true);
+      } finally {
+        busy = false;
+      }
+    };
+    function open() {
+      hideReconnect();
+      misses = 0;
+      popup = window.open(loginUrl, "appbase-signin", "popup,width=480,height=720");
+      if (!popup) return offer(false);
+      timer = setInterval(() => void look(), 500);
+    }
+    open();
+  }).finally(() => { reconnecting = undefined; });
+  return reconnecting;
+}
+
 async function request<T>(method: string, path: string, body?: unknown, operatorLogin?: "login"): Promise<T> {
+  watchActivity();
   const url = new URL(`api/${path}`, base());
   // Serialized once so every retry sends exactly the same bytes.
   const init: RequestInit = {
@@ -202,6 +339,9 @@ async function request<T>(method: string, path: string, body?: unknown, operator
   const clock = () => globalThis.performance?.now?.() ?? Date.now();
   const started = clock();
   const search = method === "POST" && /^entities\/[^/]+\/search$/.test(path);
+  // Lists, searches and summaries read with a POST: after signing in again they are sent again
+  // like any other read. Every other POST, and every PUT, PATCH and DELETE, is a write.
+  const reading = method === "GET" || (method === "POST" && /^entities\/[^/]+\/(?:search|query|summaries\/[^/]+)$/.test(path));
   // Gives up when the next attempt would start after the window, instead of waiting for nothing.
   const wait = async (delay: number | undefined): Promise<boolean> => {
     if (delay === undefined || clock() - started + delay > RETRY_WINDOW_MS) return false;
@@ -209,6 +349,7 @@ async function request<T>(method: string, path: string, body?: unknown, operator
     // A suspended tab wakes long after its timer: never send a write that late.
     return clock() - started <= RETRY_WINDOW_MS;
   };
+  let reconnected = false;
   for (let attempt = 0; ; attempt++) {
     let res: Response;
     transport?.onCall();
@@ -227,8 +368,30 @@ async function request<T>(method: string, path: string, body?: unknown, operator
       // The engine sets the document base to the declared screen entry.
       const next = operatorLogin ? location.pathname + location.search : new URL(document.baseURI).pathname;
       const loginPath = operatorLogin ?? "api/login";
-      location.href = new URL(`${loginPath}?next=${encodeURIComponent(next)}`, base()).toString();
-      throw new AppBaseError("ログインが必要です", 401, "unauthenticated", []);
+      const loginUrl = new URL(`${loginPath}?next=${encodeURIComponent(next)}`, base()).toString();
+      const unauthenticated = new AppBaseError("ログインが必要です", 401, "unauthenticated", []);
+      if (reconnected) throw unauthenticated;
+      // No window to sign in with: the page moves to the sign-in as before.
+      if (typeof window === "undefined" || typeof window.open !== "function") {
+        location.href = loginUrl;
+        throw unauthenticated;
+      }
+      const before = knownUser;
+      const user = await reconnect(loginUrl);
+      if (user === undefined) throw unauthenticated;
+      if (before !== undefined && user !== "" && user !== before) {
+        // Someone else signed in: nothing of the earlier person's page is kept or sent.
+        location.reload();
+        throw new AppBaseError("別の人でログインしました", 401, "reauthenticated", []);
+      }
+      if (user !== "") knownUser = user;
+      // A write is never sent again by itself: another tab may have signed someone else in
+      // between this check and the write. What was typed stays; the person sends it again.
+      if (!reading) {
+        throw new AppBaseError("ログインし直しました。もう一度操作してください", 401, "reauthenticated", []);
+      }
+      reconnected = true;
+      continue;
     }
     let parsed = true;
     const json = await res.json().catch(() => { parsed = false; return {}; });
@@ -554,7 +717,7 @@ async function uploadFile(slot: FileSlot, file: Blob, name?: string): Promise<Fi
 
 export function createClient(): Client {
   return {
-    me: () => request("GET", "me"),
+    me: () => request<Me>("GET", "me").then((me) => remember(me, me.user)),
     users: () => request("GET", "users"),
     people: {
       list: (options = {}) => {
@@ -739,7 +902,7 @@ export function createOperatorClient() {
     return request<OperatorReport>("GET", `${path}?${query}`, undefined, "login");
   };
   return {
-    me: () => request<{ user_id: string }>("GET", "me", undefined, "login"),
+    me: () => request<{ user_id: string }>("GET", "me", undefined, "login").then((me) => remember(me, me.user_id)),
     overview: (range: "1h" | "24h" | "7d" = "24h", page?: OperatorPageQuery) => read("overview", range, page),
     tenants: (range: "1h" | "24h" | "7d" = "24h", page?: OperatorPageQuery) => read("tenants", range, page),
     usage: (range: "1h" | "24h" | "7d" = "24h", page?: OperatorPageQuery) => read("usage", range, page),

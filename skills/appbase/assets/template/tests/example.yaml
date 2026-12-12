@@ -1,0 +1,11 @@
+# A test of this app, run with `appbase test <app_dir>` (each file on a new, empty database).
+# Write one file per behavior to keep: who takes part (users), the steps, what each expects.
+format: 1
+title: 例 - メンバーは自分の通知を読める
+users:
+  member1: { name: メンバー, roles: [member] }
+steps:
+  - name: はじめは通知がない
+    as: member1
+    notifications: true
+    expect: { status: 200, count: 0 }
