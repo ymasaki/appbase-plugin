@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="100 100 824 824">
+<defs>
+<linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FF5A4D"/><stop offset="1" stop-color="#C4161C"/></linearGradient>
+<linearGradient id="gloss" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFFFF" stop-opacity="0.22"/><stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/></linearGradient>
+<linearGradient id="paper" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#FFE6E1"/></linearGradient>
+<linearGradient id="gold" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFE04A"/><stop offset="1" stop-color="#FFB800"/></linearGradient>
+</defs>
+<rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+<rect x="100" y="100" width="824" height="412" rx="185" fill="url(#gloss)"/>
+<path d="M493.5,269.9Q512.0,230.0 530.5,269.9L707.4,652.8Q720.0,680.0 690.0,680.0L650.0,680.0Q620.0,680.0 608.1,652.5L520.7,450.2Q512.0,430.0 503.3,450.2L415.9,652.5Q404.0,680.0 374.0,680.0L334.0,680.0Q304.0,680.0 316.6,652.8Z" fill="url(#paper)"/>
+<rect x="452" y="540" width="120" height="70" rx="35" fill="url(#gold)"/>
+<rect x="252" y="712" width="520" height="64" rx="32" fill="#FFFFFF" fill-opacity="0.9"/>
+</svg>

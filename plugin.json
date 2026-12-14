@@ -1,8 +1,8 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "appbase",
-  "version": "0.15.4",
-  "description": "Build AppBase apps (AppSpec + React) and publish them to an AppBase cloud from Codex: staging, production and rollback through the developer deploy API.",
+  "version": "0.16.0",
+  "description": "Build AppBase apps (AppSpec + React) and publish them to an AppBase cloud from Codex or Antigravity: staging, production and rollback through the developer deploy API.",
   "author": {
     "name": "ymasaki",
     "url": "https://github.com/ymasaki"
@@ -10,6 +10,7 @@
   "homepage": "https://github.com/ymasaki/appbase-plugin",
   "repository": "https://github.com/ymasaki/appbase-plugin",
   "license": "Apache-2.0",
+  "logo": "assets/logo.svg",
   "keywords": [
     "appbase",
     "appspec",

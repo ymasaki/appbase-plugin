@@ -235,6 +235,12 @@ test('login, create, check, stage, production confirmation and an unknown result
     assert.equal(JSON.parse(readFileSync(creds, 'utf8')).sites[site].token, TOKEN);
     assert.ok(!existsSync(join(home, 'config', 'pending-login.json')));
     const who = await cli('whoami');
+    // A login the cloud no longer accepts (revoked or signed out elsewhere) says so and how to fix it.
+    const credsPath = join(home, 'config', 'credentials.json');
+    const goodCreds = readFileSync(credsPath, 'utf8');
+    const revoked = JSON.parse(goodCreds); revoked.sites[site].token = 'tok_revoked'; writeFileSync(credsPath, JSON.stringify(revoked));
+    await fails(['whoami'], new RegExp(`ログインが切れているか、取り消されています。appbase\\.mjs login ${site.replace(/[.]/g, '\\.')} をやり直してください`));
+    writeFileSync(credsPath, goodCreds);
     assert.match(who.stdout, /Ann（ann）/);
     assert.ok(!(started.stdout + waited.stdout + who.stdout).includes(TOKEN), 'the token is never printed');
     assert.match((await cli('apps')).stdout, /demo_app: 未使用/);
@@ -604,6 +610,7 @@ test('the update check tells of a newer plugin once a day and never fails a comm
     assert.match(first.stderr, new RegExp(`新しいバージョン ${published} があります（今は ${installed}）`));
     assert.match(first.stderr, /claude plugin update appbase@appbase/);
     assert.match(first.stderr, /codex plugin add appbase@appbase/);
+    assert.match(first.stderr, /agy plugin install https:\/\/github\.com\/ymasaki\/appbase-plugin/);
     assert.doesNotMatch(first.stdout, /新しいバージョン/, 'the notice stays off stdout');
     assert.equal(hits, 1);
     assert.equal(statSync(join(config, 'update-check.json')).mode & 0o777, 0o600);

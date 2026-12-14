@@ -55,11 +55,17 @@ codex plugin marketplace add ymasaki/appbase-plugin
 codex plugin add appbase@appbase
 ```
 
-入れたら Claude Code / Codex を起動し直す。更新は README の「更新」を見る。
+Antigravity（公開リポジトリから直接入れる。同じコマンドで入れ直すと更新）:
+
+```sh
+agy plugin install https://github.com/ymasaki/appbase-plugin
+```
+
+入れたら Claude Code / Codex / Antigravity を起動し直す。更新は README の「更新」を見る。
 
 ## 5. ログイン（端末の承認）
 
-Claude Code / Codex に「AppBase にログインして」と頼むと、AI が次を実行する。
+Claude Code / Codex / Antigravity に「AppBase にログインして」と頼むと、AI が次を実行する。
 
 ```sh
 node "<skill>/scripts/appbase.mjs" login-start <管理画面のURL>
@@ -76,4 +82,4 @@ node "<skill>/scripts/appbase.mjs" whoami   # 名前・会社・サービスが�
 node "<skill>/scripts/appbase.mjs" apps     # 登録してもらったアプリ ID が出る
 ```
 
-ここまでできたら、Claude Code / Codex に「AppBase で〜のアプリを作って」と頼めばよい。
+ここまでできたら、Claude Code / Codex / Antigravity に「AppBase で〜のアプリを作って」と頼めばよい。

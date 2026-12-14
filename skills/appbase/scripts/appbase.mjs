@@ -114,7 +114,8 @@ async function updateNotice() {
       `AppBase プラグインの新しいバージョン ${latest} があります（今は ${current}）。利用者に伝えて、更新するか確かめてください。`,
       '  Claude Code: claude plugin marketplace update appbase && claude plugin update appbase@appbase',
       '  Codex:       codex plugin marketplace upgrade appbase && codex plugin add appbase@appbase',
-      '  更新したら Claude Code / Codex を起動し直します。',
+      '  Antigravity: agy plugin install https://github.com/ymasaki/appbase-plugin',
+      '  更新したら Claude Code / Codex / Antigravity を起動し直します。',
     ].join('\n');
   } catch {
     return null;
@@ -185,6 +186,13 @@ async function call(site, method, path, body, { token, allow = [] } = {}) {
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch { data = null; }
   if (response.ok || allow.includes(response.status)) return { status: response.status, data, text };
+  // The cloud no longer accepts this terminal's login (expired early, revoked or signed out).
+  if (response.status === 401 && token) {
+    const error = new Fail(`${site} のログインが切れているか、取り消されています。appbase.mjs login ${site} をやり直してください`);
+    error.status = 401;
+    error.code = data?.error?.code;
+    throw error;
+  }
   const message = data?.error?.message || `HTTP ${response.status}`;
   const error = new Fail(message);
   error.status = response.status;

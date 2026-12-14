@@ -1,6 +1,6 @@
-# AppBase plugin for Claude Code and Codex
+# AppBase plugin for Claude Code, Codex and Antigravity
 
-Claude Code / Codex に「AppBase で〇〇のアプリを作って」と頼むと、AppBase のアプリ（AppSpec の宣言と React の画面）を作り、
+Claude Code / Codex / Antigravity に「AppBase で〇〇のアプリを作って」と頼むと、AppBase のアプリ（AppSpec の宣言と React の画面）を作り、
 AppBase のクラウドへステージング → 本番 → 戻すまで公開できるようにするプラグインです。
 手元に AppBase のエンジンや Mac アプリは要りません。公開は AppBase クラウドの公開 API（[API 仕様](skills/appbase/references/api.md)）を通ります。
 
@@ -11,7 +11,7 @@ AppBase のクラウドへステージング → 本番 → 戻すまで公開�
 
 - AppBase のクラウドを使っている会社のメンバーのアカウント（招待制）と、使うアプリ ID の登録
 - Node.js 20 以上と git
-- Claude Code または Codex
+- Claude Code・Codex・Antigravity（`agy`）のどれか
 
 アカウントやアプリ ID がまだない場合は、[初期セットアップ](skills/appbase/references/setup.md) の順に準備してください。
 
@@ -31,7 +31,13 @@ codex plugin marketplace add ymasaki/appbase-plugin
 codex plugin add appbase@appbase
 ```
 
-入れたら Claude Code / Codex を起動し直します。
+Antigravity（このリポジトリから直接入れます）:
+
+```sh
+agy plugin install https://github.com/ymasaki/appbase-plugin
+```
+
+入れたら Claude Code / Codex / Antigravity を起動し直します。
 
 ## 更新
 
@@ -56,6 +62,12 @@ codex plugin marketplace upgrade appbase
 codex plugin add appbase@appbase
 ```
 
+Antigravity（同じコマンドで入れ直すと最新になります）:
+
+```sh
+agy plugin install https://github.com/ymasaki/appbase-plugin
+```
+
 更新したら起動し直します。
 
 ## 使い方
@@ -71,6 +83,7 @@ AI が使うコマンドは `skills/appbase/scripts/appbase.mjs` です（`node 
 ```sh
 claude plugin uninstall appbase@appbase      # Claude Code
 codex plugin remove appbase@appbase          # Codex
+agy plugin uninstall appbase                 # Antigravity
 ```
 
 端末のログインは、管理画面の「アカウント設定」→「端末のログイン」で取り消せます。
@@ -84,7 +97,8 @@ codex plugin remove appbase@appbase          # Codex
 | `skills/appbase/references/` | API 仕様、初期セットアップ、アプリの書き方、アイコンの作り方、公開、困ったとき |
 | `skills/appbase/scripts/appbase.mjs` | 公開 API を呼ぶスクリプト（Node.js のみ、依存なし） |
 | `skills/appbase/assets/` | アプリのひな形、`@appbase/sdk` のソース、AppSpec の説明（中心の文書 `spec-README.md` と別の文書 `spec-reference/`） |
-| `.claude-plugin/`、`plugin.json`、`.agents/plugins/` | Claude Code と Codex のマニフェスト |
+| `.claude-plugin/`、`plugin.json`、`.agents/plugins/` | Claude Code と Codex のマニフェスト（Antigravity は `plugin.json` を読む） |
+| `assets/logo.svg` | プラグインのロゴ |
 | `LICENSE` | ライセンス（Apache License 2.0） |
 
 このリポジトリは AppBase 本体のリポジトリから組み立てたものです。変更は本体側で行います。

@@ -78,7 +78,7 @@ node "<skill>/scripts/appbase.mjs" new <作る場所>/<フォルダ名> --id <�
 - ひな形（`docs/app.md` を含む）・`appbase.json`（クラウドビルド用のツールチェーン設定）・SDK（`ui/vendor/appbase-sdk`）・`npm install`・git の最初のコミットまで行われる。
 - すでにクラウドに公開済みの自分のアプリを別の端末で取り出したいときは `appbase.mjs pull <アプリID> <フォルダ> [--env prod|staging] [--version <番号>]` を使う。既存の旧作業コピーをクラウドビルドへ切り替えるときは `appbase.mjs migrate <フォルダ>` を実行する。
 - できたフォルダの `AGENTS.md`（`CLAUDE.md` から読まれる）に、アプリの中で守る規則と AppSpec の中心の文書がある。別の文書は同じフォルダの `reference/` にある。以後の作業はそのフォルダで行う。
-  その中の「最後のメッセージ」「```question ブロック」の書式は Mac アプリの AI 向けなので、Claude Code / Codex では普段どおり会話でよい。
+  その中の「最後のメッセージ」「```question ブロック」の書式は Mac アプリの AI 向けなので、Claude Code / Codex / Antigravity では普段どおり会話でよい。
 
 **アイコンは必須**（会社のアプリ一覧の絵とファビコンになる）。新しく作ったら、または `icon` のないアプリを直すときは、
 [icon.md](references/icon.md) の手順で用意する: 手持ちの画像を使うか「おまかせ」かを聞き、おまかせならアプリの目的をシンボルにした SVG を3案描いて見せ、選んでもらってから `ui/public/icon.svg` と `spec/app.yaml` の `icon: icon.svg` に入れる。
