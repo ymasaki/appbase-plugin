@@ -51,6 +51,7 @@ writing that part of the spec (see [The references](#the-references)).
 | `calendar` | days off for the business-day functions (see [reference/dates.md](reference/dates.md)), optional |
 | `connections` | outside APIs the UI may call through the engine (see [reference/connections.md](reference/connections.md)), optional |
 | `screens` | several screens in one app, `{id, name}` each: the first at `/`, the others at `/<id>/`; who opens each is set in the management console (see [reference/screens.md](reference/screens.md)), optional |
+| `triggers` | Optional schedules that run commands on matching records. See [Scheduled triggers](reference/automatic.md#running-on-a-schedule-triggers). |
 | `jobs` | TypeScript under `server/jobs/` the platform runs on a schedule, `{id, name, code, every}` each; its calls to the app go through as a member chosen in the management console, and in the cloud it reaches nothing else (see [reference/jobs.md](reference/jobs.md)), optional |
 | `webhooks` | signed posts from outside services (a chat bot), each running a `via: webhook` command as a member chosen in the management console (see [reference/webhooks.md](reference/webhooks.md)), optional |
 
@@ -88,7 +89,8 @@ days, `1` for whole numbers), `max_length` (text), `options` (select), `entity` 
 `computed` (a value worked out when the record is read; see
 [Computed fields](reference/values.md#computed-fields-values-worked-out-when-read)), `formula` (a value worked out
 from the record itself whenever it is written, and stored; see
-[Formula fields](reference/values.md#formula-fields-values-worked-out-when-written)).
+[Formula fields](reference/values.md#formula-fields-values-worked-out-when-written)),
+`snapshot` (a value kept as of the time it was calculated. See [Snapshot fields](reference/values.md#snapshot-fields-values-as-of-when-they-were-worked-out)).
 
 A `datetime` is a time in Japan (UTC+9) to the minute, stored as `2026-11-10T09:30`; a write
 may also send seconds or an RFC 3339 time with an offset (`2026-11-10T00:30:00Z`), which is
