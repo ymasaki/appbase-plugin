@@ -7,3 +7,13 @@ main { padding: 20px 24px; }
 .muted { color: #6b7280; }
 button { font: inherit; border: 0; border-radius: 6px; padding: 7px 14px; background: #2563eb; color: #fff; cursor: pointer; }
 button.link { background: none; color: #2563eb; padding: 0; }
+
+main { max-width: 40rem; margin: 2rem auto; }
+label { display: block; font-size: 1.15rem; font-weight: 600; }
+textarea { display: block; box-sizing: border-box; width: 100%; padding: 14px; margin: 12px 0;
+  border: 1px solid #a2afbc; border-radius: 8px; font: inherit; line-height: 1.6; resize: vertical; }
+.actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.actions button { border: 0; border-radius: 6px; background: #1859a4; color: white; font: inherit;
+  padding: 10px 22px; cursor: pointer; }
+.actions button:disabled { background: #526577; cursor: default; }
+[role=alert] { color: #962b2d; }

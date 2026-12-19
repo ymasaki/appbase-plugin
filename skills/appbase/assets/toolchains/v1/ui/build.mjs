@@ -1,38 +1,14 @@
 import { build } from "esbuild";
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
-/** Read screen ids from ../spec/app.yaml (defaults to ["main"] for single-screen apps). */
 function readScreens() {
-  if (!existsSync("../spec/app.yaml")) return ["main"];
-  const raw = readFileSync("../spec/app.yaml", "utf8");
-  const lines = raw.split(/\r?\n/).map((l) => l.replace(/(^|\s)#.*$/, "").trimEnd());
-  const start = lines.findIndex((l) => /^(?:screens|"screens"|'screens')\s*:(\s|$)/.test(l));
-  if (start < 0) return ["main"];
-  const ids = [];
-  const head = lines[start].replace(/^(?:screens|"screens"|'screens')\s*:/, "").trim();
-  if (head) {
-    let flow = head;
-    for (let k = start + 1; k < lines.length && (!lines[k].trim() || /^\s/.test(lines[k])); k++) {
-      flow += ` ${lines[k].trim()}`;
-    }
-    for (const m of flow.matchAll(/\bid\s*:\s*['"]?([a-z][a-z0-9_]{0,29})['"]?/g)) ids.push(m[1]);
-  } else {
-    let itemIndent = null;
-    for (const line of lines.slice(start + 1)) {
-      if (!line.trim()) continue;
-      const indent = line.length - line.trimStart().length;
-      const dash = /^-(\s|$)/.test(line.trimStart());
-      if (itemIndent === null) {
-        if (!dash) break;
-        itemIndent = indent;
-      }
-      if (indent < itemIndent || (indent === itemIndent && !dash)) break;
-      const m = line.match(/(?:^|\s|-\s|\{\s*|,\s*)id\s*:\s*['"]?([a-z][a-z0-9_]{0,29})['"]?(?:\s|,|\}|$)/);
-      if (m) ids.push(m[1]);
-    }
-  }
-  return ids.length ? ids : ["main"];
+  const { screens } = JSON.parse(readFileSync("../app.json", "utf8"));
+  if (!screens?.length) return ["main"];
+  return screens.map(({ id }) => {
+    if (typeof id !== "string" || !/^[a-z][a-z0-9_]{0,29}$/.test(id)) throw new Error("画面の ID を確認してください");
+    return id;
+  });
 }
 
 rmSync("dist", { recursive: true, force: true });

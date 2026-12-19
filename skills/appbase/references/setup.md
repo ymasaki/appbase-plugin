@@ -23,7 +23,7 @@ AppBase は招待制。会社（テナント）ごとに運用者が用意した
 ```
 AppBase クラウドへのアプリ ID の登録をお願いします。
 - 会社: <管理画面のアドレス <管理画面のURL>/>
-- アプリ ID: <英小文字で始まり、英小文字・数字・_ だけ。63 文字まで。www 不可。例: expense_request>
+- アプリ ID: <英小文字で始まり、英小文字・数字・_ だけ。40 文字まで。www 不可。例: expense_request>
 - 何のアプリか: <1 行>
 ```
 
@@ -35,7 +35,7 @@ AppBase クラウドへのアプリ ID の登録をお願いします。
 |---|---|---|
 | Node.js 20 以上（npm を含む） | `node --version` | https://nodejs.org の LTS、または `brew install node` / `winget install OpenJS.NodeJS.LTS` |
 | git | `git --version` | macOS は `xcode-select --install`、Windows は https://git-scm.com |
-| Claude Code または Codex | `claude --version` / `codex --version` | 各製品の案内 |
+| Claude Code・Codex・Antigravity のどれか | `claude --version` / `codex --version` / `agy --version` | 各製品の案内 |
 
 Rust・AWS の CLI・AppBase の Mac アプリは要らない。
 

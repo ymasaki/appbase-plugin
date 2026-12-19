@@ -1,23 +1,19 @@
 ---
 name: appbase
-description: AppBase のアプリを作りたい・直したい・画面やデータを足したい・ステージングに出したい・本番に出したい・元に戻したい・公開したい・デプロイしたい・AppBase のクラウドに載せたい・アプリのデータをスクリプトや表計算から読みたい、と言われたとき、または AppSpec（spec/app.yaml・entities・commands）、@appbase/sdk、AppBase へのログインや初期セットアップが話題に上がったときに呼ぶ。AppBase 仕様のアプリをひな形から作り、クラウドの公開 API で検査・ステージング・本番・戻すまで行う。手元にエンジンや Mac アプリは要らない。
+description: AppBase の業務アプリを作る、修正する、検証する、ステージングや本番へ公開する、戻す、外部からデータを読む、初期設定やログインを行うときに使う。React の画面と TypeScript のサーバー関数をひな形から作り、開発用 API で公開する。
 ---
 
 # AppBase アプリの開発と公開
 
-AppBase のアプリは **宣言（AppSpec）＋ React の画面**（必要に応じて定期ジョブ `server/jobs/*.ts`）でできている。Web リクエストを受けるサーバーコード・SQL・独自 API は書けない。
-データの保存、権限、状態の変更、ログイン、ステージングと本番の分離は AppBase のクラウドが受け持つ。
+画面は React と TypeScript、業務処理は `server/index.ts` から公開する普通の TypeScript 関数で作る。入力や役割を確かめ、DB を操作するのはサーバー関数。画面は `client.call("関数名", 入力)` で依頼する。新しい会計ルールや承認条件は関数とテストに書く。
 
-| 部品 | 中身 |
-|---|---|
-| `spec/app.yaml` | アプリ ID・表示名・役割（roles）・接続・Webhook・画面・定期実行（triggers / jobs） |
-| `spec/entities/<id>.yaml` | データの型 1 つ（項目・状態・権限）。1 ファイル 1 つ |
-| `spec/commands/<id>.yaml` | 業務操作 1 つ（申請・承認など。状態を変える唯一の方法）。1 ファイル 1 つ |
-| `spec/templates/<id>.yaml` | サーバーで作る帳票（PDF / CSV）の宣言と、隣に置くデザイン（`.typ`）・画像（`assets/`）。使うときだけ |
-| `server/jobs/<id>.ts` | 予定に従って動く定期ジョブ（TypeScript）。`spec/app.yaml` の `jobs` で宣言。使うときだけ |
-| `ui/src/`、`ui/public/` | React + TypeScript の画面。通信は `@appbase/sdk` だけ |
-| `docs/app.md`（＋任意 `docs/*.md`） | アプリの目的・業務の流れ・制約・運用メモ（管理画面「仕様」タブと各タブメモに表示） |
-| `tests/*.yaml` | 守るべき振る舞い（境目・権限・状態の流れ）のテスト。1 ファイル 1 シナリオ。AI が書く |
+| 作業 | 触る場所 |
+| --- | --- |
+| 表示名、役割、外部接続、定期実行、Webhook の設定 | `app.json` |
+| 画面、入力、初期表示の架空データ | `ui/src/`、`ui/public/`、`ui/src/preview.json` |
+| 業務の判断、読み書き、外部通信 | `server/index.ts` と `server/` 内の共通関数 |
+| 成功する例、禁止する例、失敗時の取り消し | `tests/*.js` |
+| 利用者向けの目的、使い方、運用上の注意 | `docs/app.md` |
 
 このスキルのフォルダ（この `SKILL.md` があるフォルダ）を `<skill>` と書く。会社の管理画面を開いているアドレス（例: `https://example.appbase.work`。会社によっては `https://www.<domain>` のこともある）を `<管理画面のURL>` と書く。コマンドはすべて次の形で呼ぶ:
 
@@ -39,11 +35,11 @@ node "<skill>/scripts/appbase.mjs" apps            # 使えるアプリ ID
 | 結果 | 次にやること |
 |---|---|
 | `node` がない・20 未満 | [setup.md](references/setup.md) の「ツール」 |
-| `ログインしていません` / `期限切れ` | **§1 ログイン**。AppBase のアカウントがまだない人は [setup.md](references/setup.md) |
-| `使えるアプリ ID はありません` | 運用者にアプリ ID の登録を依頼してもらう（[setup.md](references/setup.md) の 3） |
-| アプリのフォルダ（`spec/app.yaml` がある）がまだない | **§2 新しく作る** |
+| `ログインしていません` / `期限切れ` | **1. ログイン**。AppBase のアカウントがまだない人は [setup.md](references/setup.md) |
+| `使えるアプリ ID はありません` | 運用者にアプリ ID の登録を依頼してもらう（[setup.md](references/setup.md) の 2） |
+| アプリのフォルダ（`app.json` がある）がまだない | **2. 新しく作る** |
 | `AppBase プラグインの新しいバージョン … があります`（標準エラー） | 利用者にそのまま伝え、表示された更新コマンドを実行するか確かめる。勝手に更新しない。古いままでも作業は続けられるが、仕様が変わっていることがある。更新したら起動し直してもらう |
-| アプリのフォルダがある | **§3 作る・直す**、公開を頼まれたら **§4** |
+| アプリのフォルダがある | **3. 作る・直す**、公開を頼まれたら **4. 公開する** |
 
 ## 1. ログイン（端末をブラウザで承認する）
 
@@ -65,50 +61,28 @@ node "<skill>/scripts/appbase.mjs" login-wait                                  #
 
 ## 2. 新しく作る
 
-作り始める前に、利用者へ次を短く聞く（2〜3 問まで。専門用語は使わない）。
-
-1. 何をするアプリか、誰が使うか（役割は何種類か。例: 申請する人と承認する人）
-2. 使うアプリ ID（`apps` に出ている、運用者が登録した ID から選ぶ。後から変えられない）
-3. アプリのアイコン: 手持ちの画像を使うか、目的から候補を描いて選ぶ「おまかせ」か
+利用者と、使う人、作業、役割ごとの閲覧範囲、アプリ ID を確認する。すでに会話で決まった内容はそのまま使う。既存のアプリで手元に作業フォルダがない場合は、`pull` で新しいフォルダに取り出す。公開済みの内容を上書きしない。
 
 ```sh
-node "<skill>/scripts/appbase.mjs" new <作る場所>/<フォルダ名> --id <アプリID> --name "<表示名>"
+node "<skill>/scripts/appbase.mjs" new <作業フォルダ> --id <アプリID> --name <表示名>
+node "<skill>/scripts/appbase.mjs" pull <アプリID> <別の作業フォルダ> --env staging
 ```
 
-- ひな形（`docs/app.md` を含む）・`appbase.json`（クラウドビルド用のツールチェーン設定）・SDK（`ui/vendor/appbase-sdk`）・`npm install`・git の最初のコミットまで行われる。
-- すでにクラウドに公開済みの自分のアプリを別の端末で取り出したいときは `appbase.mjs pull <アプリID> <フォルダ> [--env prod|staging] [--version <番号>]` を使う。既存の旧作業コピーをクラウドビルドへ切り替えるときは `appbase.mjs migrate <フォルダ>` を実行する。
-- できたフォルダの `AGENTS.md`（`CLAUDE.md` から読まれる）に、アプリの中で守る規則と AppSpec の中心の文書がある。別の文書は同じフォルダの `reference/` にある。以後の作業はそのフォルダで行う。
-  その中の「最後のメッセージ」「```question ブロック」の書式は Mac アプリの AI 向けなので、Claude Code / Codex / Antigravity では普段どおり会話でよい。
-
-**アイコンは必須**（会社のアプリ一覧の絵とファビコンになる）。新しく作ったら、または `icon` のないアプリを直すときは、
-[icon.md](references/icon.md) の手順で用意する: 手持ちの画像を使うか「おまかせ」かを聞き、おまかせならアプリの目的をシンボルにした SVG を3案描いて見せ、選んでもらってから `ui/public/icon.svg` と `spec/app.yaml` の `icon: icon.svg` に入れる。
+ひな形は `app.json`・`appbase.json`、SDK、開発手順を含む。最初にアプリ内の `AGENTS.md` を読む。アプリ一覧で見分けやすい [アイコン](references/icon.md) を用意して `app.json` の `icon` に指定する。管理者が設定する秘密をファイルに含めない。
 
 ## 3. 作る・直す
 
-**必ず [develop.md](references/develop.md) と [develop-example.md](references/develop-example.md)（見本と落とし穴）を読んでから** spec と画面を書く。要点:
-
-- **変更前**: `docs/app.md`（および関連する `docs/*.md`）を先に読み、業務背景・用語・触ってはいけない制約を踏まえて作業する。
-- 変更してよいのは `spec/`、`ui/src/`、`ui/public/`、`server/`（定期ジョブ `server/jobs/*.ts` を使うとき）、`docs/`（小文字 `.md` ファイルのみ。リンク不可）、`tests/`（`*.yaml`）だけ。npm の依存の追加、`ui/package.json`・`ui/build.mjs`・`ui/vendor/` の変更はしない。
-- **変更後**: 会話で決まった仕様・用語・制約や、追加・変更した設定値・外部接続・Webhook・定期ジョブ・画面の運用メモを `docs/app.md` へ自動で更新する。`## 概要と業務の流れ` が埋まったら初期マーカー `<!-- appbase-doc-template -->` を外す。業務窓口や外部キーの再発行手順など AI が判断できない事実だけ、利用者に 1〜2 問で確認して埋める。
-- **テスト**: spec を変えたら、会話と差分から守るべき境目のテストを `tests/<名前>.yaml` に足す・直す（形は `tests/example.yaml` と同じ `format: 1`・`users`・`steps`・`expect`。`_` や `.` で始まる名前は流れない）。利用者には YAML を見せず、「『3万円ちょうどは領収書なしで出せる』を守る確認を足しました」のように守っている決まりを 1 文で伝える。テストが落ちたら「『申請者は承認できない』が守られなくなります。今回の変更でそうしたいですか」と業務の言葉で聞き、spec とテストのどちらを直すか決める。
-- 状態の変更（申請・承認など）は commands で宣言する。権限は spec に書き、画面でボタンを隠すことを権限の代わりにしない。
-- 値の入った項目の ID を変えたり消したり型を変えたりしない（公開時に拒否される）。追加は安全。
-- ユーザーのデータは React のテキストとして表示する。`innerHTML`・`dangerouslySetInnerHTML`・外部スクリプト・外部への `fetch` は使えない（外部の API は `connections` の宣言と `client.connections.request` で。`reference/connections.md`）。
-- 画面の文言は平易な日本語。
-
-仕上げに毎回:
+1. [開発手順](references/develop.md) と [処理とテストの例](references/develop-example.md) を読んで、実行者と許可する操作を決める。保存済みの行と `ctx.user` から判定する。他人の行の ID、他人の名前、改ざんした登録内容を渡されるケースも考える。
+2. 画面向けは `actions`、管理画面のトリガー向けは `triggers`、定期実行は `schedules`、署名付き受信は `webhooks` として関数を公開する。同じ判断を複数の入口で使う場合は一つの普通の関数にまとめる。実行中の JS エンジンは QuickJS。Node.js 固有の機能や直接のネットワーク、ファイル操作は使わない。
+3. 関連する更新を `db.transaction` で一括確定する。外部への送信を一緒に予約する場合は `tx.deferFetch` を使う。即時の `fetch` はトランザクションの外で許可された接続先に限定する。詳細は作業フォルダの `reference/` を参照する。
+4. `tests/*.js` に実際の呼び出しを書く。画面には入力中、待機中、空、失敗した場合の表示を用意する。`docs/app.md` の概要を実際の業務に合わせ、テンプレートのコメントを外す。権限、設定、外部へ送る情報と相手、エラー時の確認方法を伝える。
+5. 次を実行し、型と画面、アプリのテスト結果を確認する。テストの省略やブラウザー未検出を合格としない。秘密や本物のデータをサンプルに入れない。
 
 ```sh
-node "<skill>/scripts/appbase.mjs" check <アプリのフォルダ>       # クラウドで spec と docs/ を検査し tests/ を流す → 型チェック → ビルド（ui/dist） → アイコンの確認
-node "<skill>/scripts/appbase.mjs" verify-ui <アプリのフォルダ>   # ヘッドレスブラウザで画面の自動検証（描画・Console/例外・通信/CSP・初回書込なし・レイアウト・役割別表示）
+(cd <作業フォルダ>/ui && npm run check)
+node "<skill>/scripts/appbase.mjs" check <作業フォルダ>
+node "<skill>/scripts/appbase.mjs" verify-ui <作業フォルダ> --shots <確認用フォルダ>
 ```
-
-- `verify-ui` は `ui/dist` を AppSpec 駆動のモック API と本番同等の CSP で開き、実データや外部 API には一切触れずに検証する。不合格（`fail`）が出たらエラー内容を直して再ビルド・再検証を最大 3 ラウンドまで行い、3 ラウンドで直らなければ未解消の項目を利用者に伝える。`docs/app.md` の画面要件と突き合わせて確認結果を報告する。Chrome / Chromium がない端末では `untested` となり公開を止めない。
-- テストが大きくて `check` で流せないときは、`stage` の後にクラウドで流れる（結果は `status`）。
-
-`check` と `stage` は、アイコン（`spec/app.yaml` の `icon` と `ui/public` のファイル）がないと止まる。そのときは [icon.md](references/icon.md) の手順で用意する。
-
-エラーがなくなるまで直し、`docs/app.md` の更新を確認してから git にコミットする。
 
 ## 4. 公開する（ステージング → 本番 → 戻す）
 
@@ -117,7 +91,6 @@ node "<skill>/scripts/appbase.mjs" verify-ui <アプリのフォルダ>   # ヘ�
 ```sh
 node "<skill>/scripts/appbase.mjs" stage <アプリのフォルダ> --notes "<利用者向けの変更の説明>"   # check の後に実行。ソースと docs/ を送信してクラウドでビルドし、ステージングへ公開
 node "<skill>/scripts/appbase.mjs" pull <アプリID> <展開先フォルダ> [--env prod|staging]         # 公開済みの自分のアプリのソースと docs/ をクラウドから取得
-node "<skill>/scripts/appbase.mjs" migrate <アプリのフォルダ>                                    # 旧作業コピーに appbase.json を作ってクラウドビルドへ移行
 node "<skill>/scripts/appbase.mjs" request <アプリのフォルダ>                                    # 外部の接続を会社に申請（stage が「外部アクセスの申請が必要です」で止まったとき）
 node "<skill>/scripts/appbase.mjs" status <アプリID>                                            # 各環境のバージョン・世代、ドキュメント確認結果、テストの結果と本番に出せるか、止まっている操作
 node "<skill>/scripts/appbase.mjs" rerun-tests <アプリID>                                       # ステージングのテストを今のエンジンで流し直す（結果待ち・不明のとき）
@@ -133,20 +106,10 @@ node "<skill>/scripts/appbase.mjs" rollback <アプリID> --env prod --confirm-p
 - 公開の結果がわからなかった（時間切れ・通信の失敗）ときは、同じ `stage` を繰り返さない。スクリプトが状態を表示するので、
   止まっている操作があれば利用者に確かめて `resume <操作ID> --app <アプリID>` か `cancel <操作ID> --app <アプリID>` を選ぶ（本番の操作は `--confirm-production`）。
 
-## 4b. データを外から読めるようにする
 
-利用者が「アプリのデータをスクリプト・表計算・ほかのツールから読みたい」と頼んだら、[deploy.md](references/deploy.md) の「データを外から読めるようにする」に従う。読むだけで、AppSpec には書かない。
+## 4b. 外から読めるようにする
 
-```sh
-node "<skill>/scripts/appbase.mjs" expose <アプリID> --env staging --file <申請の JSON>   # 集計と一覧（項目）を環境ごとに申請する
-node "<skill>/scripts/appbase.mjs" expose <アプリID> --status                             # 申請の状態と、定義が変わって閉じた項目
-```
-
-- spec を読んで、目的に要る集計と一覧の項目だけを選ぶ（一覧には並べ替えられる項目を入れる）。`description` に何に使うかを書く。申請はその環境で動いているビルドで検査される。
-- 許可はテナントの管理者が管理画面の組織ページ「外からの読み取り」で、トークンは読む人本人が「アカウント設定」→「アクセストークン」で発行する。
-- **トークンを利用者に聞かない・会話に貼ってもらわない・ファイルやコードに書かない。** 例のコードは、本人が環境変数やスクリプトのプロパティに入れた値を読む形で書く。
-- 許可した項目が読む定義を変えて公開したら、`expose --status` で閉じた項目を確かめ、申請し直す。
-- AI のアプリ（claude.ai・Claude Desktop・ChatGPT）からつなぐときは、MCP の URL `<アプリの URL>/api/mcp` を案内する。テナントの管理者の許可が前提で、本人が同意の画面で許可する。ツールは読むだけ。Claude Code（この端末への戻り先）は今はつながらない。申請が変わったらつなぎ直す（[deploy.md](references/deploy.md) の「AI のアプリ（MCP）からつなぐ」）。
+`server/index.ts` で `reads` を公開し、利用メンバーごとに返せる項目と行だけを返す。対象環境に公開後、[申請と読み取り](references/deploy.md) に従って `expose` で管理者に申請する。承認済みの関数を外部 API や MCP から呼び出せる。サーバーの処理が変われば再確認が要る。
 
 ## 4c. テナント共通ナレッジベースを読み書きする
 
@@ -160,7 +123,7 @@ node "<skill>/scripts/appbase-kb.mjs" push <local-file.md> <space>/<path>
 node "<skill>/scripts/appbase-kb.mjs" pull <space[/prefix]> <local-dir>
 ```
 
-- 新しいアプリを作るときは、テナントのナレッジベースから業務ルール・用語定義・KPI 定義を参照するか利用者に確認し、会社の前提に沿った AppSpec と UI を作れる。
+- 新しいアプリを作るときは、テナントのナレッジベースから業務ルール・用語定義・KPI 定義を参照するか利用者に確認し、会社の前提に沿った 処理と画面 を作れる。
 - AI クライアント（MCP）からは `<サービスサイト URL>/knowledge-api/mcp`（読むだけ）でつなげる（管理者がナレッジ画面で MCP 連携を有効にしている場合）。
 
 ## 4d. データを一括エクスポート・ステージング初期化する
@@ -168,7 +131,7 @@ node "<skill>/scripts/appbase-kb.mjs" pull <space[/prefix]> <local-dir>
 利用者が「データを一括エクスポートしたい」「ステージング環境のテストデータを初期化したい」と頼んだときは、`login --data`（`scope=deploy_data`）で承認した端末から実行する。データの一括インポート（CSV/JSON）は管理画面の「データ」タブ（またはローカル CLI）で行う。
 
 ```sh
-node "<skill>/scripts/appbase.mjs" export <アプリID> --entity <エンティティID> [--env staging|prod] [--format json|csv] [--out <パス>]
+node "<skill>/scripts/appbase.mjs" export <アプリID> --table <テーブル名> [--env staging|prod] [--format json|csv] [--out <パス>]
 node "<skill>/scripts/appbase.mjs" reset-staging <アプリID> --confirm <アプリID> [--wait]
 ```
 
@@ -180,22 +143,9 @@ node "<skill>/scripts/appbase.mjs" reset-staging <アプリID> --confirm <アプ
 
 ## やってはいけないこと
 
-- API キー・パスワード・トークン（外から読むためのアクセストークンも）を聞き出す、会話に貼ってもらう、コード・spec・`docs/`・設定値・申請の JSON に書く、資格情報のファイルを読む・表示する。
+- API キー・パスワード・トークン（外から読むためのアクセストークンも）を聞き出す、会話に貼ってもらう、コード・`app.json`・`docs/`・設定値・申請の JSON に書く、資格情報のファイルを読む・表示する。
 - 公開前の検査（`check`）を飛ばしてステージングに出す。
 - 利用者に確かめずに本番へ出す（promote）・戻す（rollback）・本番の操作を再開／取り消す。
 - 失敗した公開を、状態を確かめずに同じコマンドで何度も繰り返す。
 - 他人のアプリを公開しようとする、運用者の権限や AWS の認証情報を求める。
 - `ui/vendor/appbase-sdk` やスクリプトを書き換えて制限を回避する。足りない機能は「AppBase にまだない」と伝える。
-
-## 利用者への最後の案内（例）
-
-```
-ステージングに出しました（バージョン 3）。
-  ステージング: https://staging.<app-host>.<domain>/
-  管理画面（データ・設定値・共有）: <管理画面のURL>/login
-
-確かめて問題なければ「本番に出して」と言ってください。同じものを本番に出します。
-うまくいかなければ一つ前のバージョンに戻せます（データは戻りません）。
-```
-
-`<app-host>` はアプリ ID の `_` を `-` にしたもの。アプリを開くには、管理画面にログインしてからアプリを開く。

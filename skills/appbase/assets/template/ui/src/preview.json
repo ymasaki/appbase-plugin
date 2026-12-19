@@ -1,0 +1,8 @@
+{
+  "sample": {
+    "getMemo": "発注内容を確認する"
+  },
+  "empty": {
+    "getMemo": ""
+  }
+}

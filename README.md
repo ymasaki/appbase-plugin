@@ -1,6 +1,6 @@
 # AppBase plugin for Claude Code, Codex and Antigravity
 
-Claude Code / Codex / Antigravity に「AppBase で〇〇のアプリを作って」と頼むと、AppBase のアプリ（AppSpec の宣言と React の画面）を作り、
+Claude Code / Codex / Antigravity に「AppBase で〇〇のアプリを作って」と頼むと、AppBase のアプリ（TypeScript のサーバー関数と React の画面）を作り、
 AppBase のクラウドへステージング → 本番 → 戻すまで公開できるようにするプラグインです。
 手元に AppBase のエンジンや Mac アプリは要りません。公開は AppBase クラウドの公開 API（[API 仕様](skills/appbase/references/api.md)）を通ります。
 
@@ -96,7 +96,7 @@ agy plugin uninstall appbase                 # Antigravity
 | `skills/appbase/SKILL.md` | AI への手順（作る・検査・公開・戻す） |
 | `skills/appbase/references/` | API 仕様、初期セットアップ、アプリの書き方、アイコンの作り方、公開、困ったとき |
 | `skills/appbase/scripts/appbase.mjs` | 公開 API を呼ぶスクリプト（Node.js のみ、依存なし） |
-| `skills/appbase/assets/` | アプリのひな形、`@appbase/sdk` のソース、AppSpec の説明（中心の文書 `spec-README.md` と別の文書 `spec-reference/`） |
+| `skills/appbase/assets/` | アプリのひな形、`@appbase/sdk` のソース、サーバーと画面の開発手順（`server-README.md`・`server-reference/`） |
 | `.claude-plugin/`、`plugin.json`、`.agents/plugins/` | Claude Code と Codex のマニフェスト（Antigravity は `plugin.json` を読む） |
 | `assets/logo.svg` | プラグインのロゴ |
 | `LICENSE` | ライセンス（Apache License 2.0） |

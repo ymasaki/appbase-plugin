@@ -1,0 +1,53 @@
+# 外部接続と送信予約
+
+接続ごとに許可する HTTPS の宛先、パス、メソッド、利用できる役割を `app.json` の `connections` に書きます。
+
+```json
+[
+  {
+    "id": "stock",
+    "name": "在庫サービス",
+    "base_url": "https://inventory.example.com/v1",
+    "methods": ["GET", "POST"],
+    "roles": ["member"],
+    "auth": { "header": "Authorization", "prefix": "Bearer ", "secret": "STOCK_TOKEN" }
+  }
+]
+```
+
+管理者が宛先を許可し、環境ごとに秘密の値を管理画面から登録します。コードには秘密の名前だけを書きます。Webhook の受信用と外部送信用でキーを分け、公開後に同じキーの用途を変えた場合は新しい値を設定します。秘密の値は設定したときの `base_url` にだけ送られるので、接続の `base_url` を変えて公開した場合も、管理画面で送信先を確かめて値を設定し直します。この仕組みが入る前に設定した値は、設定し直すまで `base_url` を変えても送られます。接続先を限りたい値は、管理画面で一度設定し直します。AppBase が送信時に認証情報を付けるので、アプリには秘密の値を渡しません。URL を入力から丸ごと受け取らず、固定の接続先に必要な引数だけを加えます。
+
+```ts
+async function lookup(code: string) {
+  const url = "https://inventory.example.com/v1/items?q=" + encodeURIComponent(code);
+  const response = await fetch(url, { headers: { Accept: "application/json" } });
+  if (!response.ok) throw Error("在庫を確認できませんでした");
+  return response.json();
+}
+```
+
+`fetch(url, { method, headers, body, connection })` を使います。既定は GET。本文は文字列で、JSON を送るときは `JSON.stringify(data)` と `Content-Type: application/json` を指定します。複数の接続に該当する場合は `connection` に接続 ID を指定します。認証、Cookie、Host などのヘッダーや同じヘッダーの重複指定はできません。
+
+URL のパスに書けるのは `A-Za-z0-9` と `-._~/:,=+@` だけです。`.`・`..` の区切り、`%` で符号化した文字、`//`、タブや改行を含む URL は送らずに拒否します（書いた URL と実際の送り先が変わらないようにするため）。利用者の入力をパスに入れるときは、この文字だけであることを先に確かめてください。クエリの値は `encodeURIComponent` で符号化できます。
+
+返り値は `ok`、`status`、公開可能な `headers` を持ち、本文を `json()` または `text()` で1回読めます。
+
+HTTP の 404 や 500 は応答として返るので、`response.ok` を確認します。接続失敗や応答途中の切断は `try/catch` で `TypeError` として扱えます。送信が相手に届いた可能性もあるので、書き込みを自動でやり直さないでください。許可先や役割の違反は AppBase が関数の実行を止めます。
+
+## 更新に伴う送信
+
+DBの処理中は即時送信できません。確定後に送る場合は同じ取引で予約します。
+
+```ts
+return db.transaction(async tx => {
+  const order = await tx.table("orders").create({ code, quantity });
+  const sendId = await tx.deferFetch("https://inventory.example.com/v1/orders", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Idempotency-Key": order.id },
+    body: JSON.stringify({ id: order.id, code, quantity }),
+  });
+  return { id: order.id, sendId };
+});
+```
+
+更新を取り消すと送信予約も消えます。戻るのは予約 ID です。実行者の役割や共有範囲、公開中のコードが送信までに変わると、送信は拒否されます。すでに確定した業務データは残ります。送信したか判断できないときは外部サービスで確認してから対応してください。

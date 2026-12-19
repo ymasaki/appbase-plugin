@@ -5,8 +5,8 @@
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
-    "typecheck": "tsc --noEmit",
-    "check": "\"__APPBASE_BIN__\" check .. && tsc --noEmit && node build.mjs"
+    "typecheck": "tsc --noEmit && tsc -p ../server/tsconfig.json",
+    "check": "\"__APPBASE_BIN__\" check .. && npm run typecheck && node build.mjs"
   },
   "dependencies": {
     "@appbase/sdk": "file:__SDK_DIR__",

@@ -1,8 +1,8 @@
 {
   "name": "appbase",
   "displayName": "AppBase",
-  "version": "0.16.1",
-  "description": "Build AppBase apps (AppSpec + React) and publish them to an AppBase cloud from Claude Code: staging, production and rollback through the developer deploy API.",
+  "version": "0.17.0",
+  "description": "Build AppBase apps (TypeScript server functions and React) and publish them to an AppBase cloud from Claude Code: staging, production and rollback through the developer deploy API.",
   "author": {
     "name": "ymasaki",
     "url": "https://github.com/ymasaki"
@@ -12,7 +12,7 @@
   "license": "Apache-2.0",
   "keywords": [
     "appbase",
-    "appspec",
+    "typescript",
     "react",
     "deploy"
   ]

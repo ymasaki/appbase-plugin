@@ -1,11 +1,10 @@
 # アプリのアイコンを作る
 
 AppBase のアプリには**アイコンが必須**です。アイコンは、会社のアプリ一覧（サービス画面のホーム）でアプリを見分ける絵になり、アプリの各画面のファビコン（ブラウザーのタブの絵）にもなります。
-`spec/app.yaml` の `icon` に書いたファイルが使われます。`icon` がないアプリは `check` と `stage` が止まります。
+`app.json` の `icon` に書いたファイルが使われます。`icon` がないアプリは `check` と `stage` が止まります。
 
-```yaml
-# spec/app.yaml
-icon: icon.svg   # ui/public/icon.svg（ビルドで ui/dist/icon.svg になる）
+```json
+{ "icon": "icon.svg" }
 ```
 
 - `.svg` か `.png`、64 KiB まで。`ui/public/` に置く（ビルドで `ui/dist/` に写る）。パスは `ui/dist` の中の場所で、英数字と `_ - .` を `/` でつなぐ。
@@ -23,7 +22,7 @@ icon: icon.svg   # ui/public/icon.svg（ビルドで ui/dist/icon.svg になる�
 
 ### 1. アプリの目的を読み取る
 
-`spec/app.yaml`（`name`・`roles`・`screens`）、`spec/entities/`・`spec/commands/` の名前、利用者とのこれまでの会話から、**誰が・何をするアプリか**を1文にまとめる（例: 「社員が経費を申請し、部長が承認する」）。
+`app.json`、`docs/app.md`、利用者との会話をもとに、誰が何をするかを短くまとめる。
 
 ### 2. シンボルを3つ考える
 
@@ -50,7 +49,7 @@ icon: icon.svg   # ui/public/icon.svg（ビルドで ui/dist/icon.svg になる�
 ### 4. 決めた案を入れる
 
 1. 選ばれた SVG を `ui/public/icon.svg` に保存する（一時フォルダの残りは消してよい）。
-2. `spec/app.yaml` に `icon: icon.svg` を書く。
+2. `app.json` に `"icon": "icon.svg"` を書く。
 3. `check` を実行し、`アイコン: icon.svg` と表示されることを確かめる。
 
 ## 描くときの決まり

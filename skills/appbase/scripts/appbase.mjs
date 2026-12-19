@@ -6,17 +6,16 @@
 //   appbase.mjs login-start <管理画面のURL> [--data] / login-wait
 //   appbase.mjs logout | whoami | apps [--prefix <id>] [--after <cursor>] [--all] | status <app>
 //   appbase.mjs new <dir> --id <app_id> --name <表示名> [--no-install]
-//   appbase.mjs migrate <app_dir>               opt an existing workspace into cloud source builds (appbase.json)
 //   appbase.mjs pull <app> <dir> [--env prod|staging] [--version <n>] [--no-install]
 //                                              restore a published app's source workspace from the cloud
-//   appbase.mjs check <app_dir> [--spec-only] [--rights]
+//   appbase.mjs check <app_dir>
 //   appbase.mjs verify-ui <app_dir> [--shots <dir>] [--json] [--role <id>]
 //                                              verify built UI in a headless browser with mock data
 //   appbase.mjs request <app_dir>               ask the tenant administrator to allow outside connections
 //   appbase.mjs expose <app> --file <request.json> [--env staging|prod] | expose <app> --status
 //                                              request what an environment lets members read from outside
-//   appbase.mjs export <app> --entity <entity> [--env staging|prod] [--format json|csv] [--out <file>]
-//                                              export all records of an entity (requires login --data)
+//   appbase.mjs export <app> --table <table> [--env staging|prod] [--format json|csv] [--out <file>]
+//                                              export all records of a table (requires login --data)
 //   appbase.mjs reset-staging <app> --confirm <app> [--wait] [--timeout <sec>]
 //                                              reset staging data only (requires login --data; prod always refused)
 //   appbase.mjs stage <app_dir> [--notes <text>] [--no-typecheck] [--no-build]
@@ -50,10 +49,10 @@ const MAX_DOC_FILE_BYTES = 32 * 1024;
 const MAX_DOC_TOTAL_BYTES = 128 * 1024;
 const MAX_DOC_PATH_LEN = 240;
 const MAX_PROPERTY_KEYS = 200;
-// The app's tests (docs/design/server-tests.md §3): tests/*.yaml, flat, at most 200 files and 1 MiB.
+// The app's tests (docs/server-runtime.md): tests/*.js, flat, at most 200 files and 1 MiB.
 const MAX_TEST_FILES = 200;
 const MAX_TEST_BYTES = 1024 * 1024;
-const TEST_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]*\.yaml$/;
+const TEST_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]*\.js$/;
 const TESTS_FORMAT = 1;
 const UI_SRC_EXTS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.css', '.json']);
 const PROPERTY_SCAN_EXTS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs']);
@@ -129,7 +128,7 @@ function parse(argv) {
     const a = argv[i];
     if (!a.startsWith('--')) { args.push(a); continue; }
     const key = a.slice(2);
-    if (['confirm-production', 'confirm-tests-removed', 'no-install', 'no-build', 'no-typecheck', 'spec-only', 'rights', 'open', 'all', 'status', 'data', 'wait', 'json'].includes(key)) flags[key] = true;
+    if (['confirm-production', 'confirm-tests-removed', 'no-install', 'no-build', 'no-typecheck', 'open', 'all', 'status', 'data', 'wait', 'json'].includes(key)) flags[key] = true;
     else if (i + 1 < argv.length) flags[key] = argv[++i];
     else throw new Fail(`--${key} に値がありません`);
   }
@@ -261,12 +260,12 @@ async function logout(flags) {
 
 // ---- app files ---------------------------------------------------------------------------
 // The same boundary as the engine (artifact_boundary.rs): the chosen app folder is trusted,
-// but spec/, ui/ and ui/dist/ must be real folders, and below spec/ and ui/dist/ only real
+// app.json must be a regular file. Source and output directories contain only real
 // folders and files are allowed. Nothing outside the app is read or sent.
 function appDir(dirArg, { dist = false } = {}) {
   let dir;
   try { dir = realpathSync(resolve(dirArg || '.')); } catch { throw new Fail(`${resolve(dirArg || '.')} がありません`); }
-  for (const rel of dist ? ['spec', 'ui', 'ui/dist'] : ['spec']) {
+  for (const rel of dist ? ['server', 'ui', 'ui/dist'] : ['server']) {
     let st;
     try { st = lstatSync(join(dir, rel)); } catch { st = null; }
     if (!st?.isDirectory()) {
@@ -274,10 +273,10 @@ function appDir(dirArg, { dist = false } = {}) {
       throw new Fail(`${rel} は実際のフォルダである必要があります（リンクは使えません）: ${dir}`);
     }
   }
-  regularTree(join(dir, 'spec'));
+  regularTree(join(dir, 'server'));
   if (dist) regularTree(join(dir, 'ui', 'dist'));
-  const app = lstatSync(join(dir, 'spec', 'app.yaml'), { throwIfNoEntry: false });
-  if (!app?.isFile()) throw new Fail(`${dir} に spec/app.yaml がありません（AppBase のアプリのフォルダを指定してください）`);
+  const app = lstatSync(join(dir, 'app.json'), { throwIfNoEntry: false });
+  if (!app?.isFile()) throw new Fail(`${dir} に app.json がありません（AppBase のアプリのフォルダを指定してください）`);
   return dir;
 }
 function regularTree(dir) {
@@ -286,68 +285,49 @@ function regularTree(dir) {
     if (entry.isDirectory()) regularTree(join(dir, entry.name));
   }
 }
-/** `id: <id>` from spec/app.yaml: plain, single- or double-quoted, with an optional comment. */
-function readAppId(text) {
-  const line = text.split(/\r?\n/).find((l) => /^id\s*:/.test(l));
-  let value = line?.replace(/^id\s*:\s*/, '').replace(/\s+#.*$/, '').trim() ?? '';
-  const quoted = value.match(/^"([^"\\]*)"$/) || value.match(/^'([^']*)'$/);
-  if (quoted) value = quoted[1];
-  return /^[a-z][a-z0-9_]{0,62}$/.test(value) ? value : null;
+
+function readSettings(text) {
+  let app;
+  try { app = JSON.parse(text); } catch { throw new Fail('app.json を JSON として読めません'); }
+  if (!app || typeof app !== 'object' || Array.isArray(app)) throw new Fail('app.json はオブジェクトにしてください');
+  return app;
 }
-/** `icon: <path>` from spec/app.yaml (null without one): plain or quoted, with an optional comment. */
+function settingsText(dir) {
+  return readFileSync(join(dir, 'app.json'), 'utf8');
+}
+function readAppId(text) {
+  const { id } = readSettings(text);
+  return typeof id === 'string' && /^[a-z][a-z0-9_]{0,62}$/.test(id) ? id : null;
+}
 function readIcon(text) {
-  const line = text.split(/\r?\n/).find((l) => /^icon\s*:/.test(l));
-  if (!line) return null;
-  let value = line.replace(/^icon\s*:\s*/, '').replace(/\s+#.*$/, '').trim();
-  const quoted = value.match(/^"([^"\\]*)"$/) || value.match(/^'([^']*)'$/);
-  if (quoted) value = quoted[1];
-  return value || null;
+  const { icon } = readSettings(text);
+  return typeof icon === 'string' ? icon : null;
 }
 /**
- * Every app shows its icon in the company's app list and as its favicon (spec/app.yaml `icon`):
+ * Every app shows its icon in the company's app list and as its favicon (app.json `icon`):
  * this tool does not check or publish an app without one. `dist`: the built file must be there.
  */
 function requireIcon(dir, { dist = false } = {}) {
-  const icon = readIcon(readFileSync(join(dir, 'spec', 'app.yaml'), 'utf8'));
+  const icon = readIcon(readFileSync(join(dir, 'app.json'), 'utf8'));
   const how = 'references/icon.md の手順でアイコンを作ってください（アプリの目的から候補を描いて選ぶ「おまかせ」もできます）';
-  if (!icon) throw new Fail(`アプリのアイコンがありません。spec/app.yaml に icon: icon.svg のように書きます。${how}`);
-  if (!/^[A-Za-z0-9_.-]+(\/[A-Za-z0-9_.-]+)*\.(svg|png)$/.test(icon) || icon.split('/').some((p) => p === '.' || p === '..')) {
-    throw new Fail(`spec/app.yaml の icon（${icon}）は ui/public に置いた .svg か .png のファイルを、icon.svg のように書いてください`);
+  if (!icon) throw new Fail(`アプリのアイコンがありません。app.json に "icon": "icon.svg" のように書きます。${how}`);
+  if (icon.length > 100 || !/^[A-Za-z0-9_.-]+(\/[A-Za-z0-9_.-]+)*\.(svg|png)$/.test(icon) || icon.split('/').some((p) => p === '.' || p === '..')) {
+    throw new Fail(`app.json の icon（${icon}）は ui/public に置いた .svg か .png のファイルを、100 文字以内で icon.svg のように書いてください`);
   }
   const places = dist ? ['dist'] : ['public', 'dist'];
-  if (!places.some((p) => lstatSync(join(dir, 'ui', p, icon), { throwIfNoEntry: false })?.isFile())) {
+  const found = places.map((p) => ({ p, st: lstatSync(join(dir, 'ui', p, icon), { throwIfNoEntry: false }) })).find(({ st }) => st?.isFile());
+  if (!found) {
     throw new Fail(`アイコンのファイル ui/${dist ? 'dist' : 'public'}/${icon} がありません。${how}`);
+  }
+  if (found.st.size === 0 || found.st.size > 65536) {
+    throw new Fail(`アイコンのファイル ui/${found.p}/${icon} は 1 バイト以上 64 KiB 以下にしてください。${how}`);
   }
   return icon;
 }
 function appId(dir) {
-  const id = readAppId(readFileSync(join(dir, 'spec', 'app.yaml'), 'utf8'));
-  if (!id) throw new Fail('spec/app.yaml の id が読めません（英小文字で始まり、英小文字・数字・_ の ID を書いてください）');
+  const id = readAppId(readFileSync(join(dir, 'app.json'), 'utf8'));
+  if (!id) throw new Fail('app.json の id が読めません（英小文字で始まり、英小文字・数字・_ の ID を書いてください）');
   return id;
-}
-function specSources(dir) {
-  const spec = {};
-  const add = (rel) => { spec[rel] = readFileSync(join(dir, 'spec', rel), 'utf8'); };
-  add('app.yaml');
-  for (const sub of ['entities', 'commands', 'templates']) {
-    const at = join(dir, 'spec', sub);
-    if (!existsSync(at)) continue;
-    for (const entry of readdirSync(at, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
-      if (entry.isFile() && /^[^.][^/\\]*\.ya?ml$/.test(entry.name)) add(`${sub}/${entry.name}`);
-      // A template's design (Typst), as text.
-      if (sub === 'templates' && entry.isFile() && /^[a-z0-9_-]+\.typ$/.test(entry.name)) add(`${sub}/${entry.name}`);
-    }
-  }
-  // A template's images, in base64 (the server checks their names, kinds and sizes).
-  const assets = join(dir, 'spec', 'templates', 'assets');
-  if (existsSync(assets)) {
-    for (const entry of readdirSync(assets, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
-      if (entry.isFile() && /^[a-z0-9_-]+\.(png|jpe?g|svg|pdf)$/.test(entry.name)) {
-        spec[`templates/assets/${entry.name}`] = readFileSync(join(assets, entry.name)).toString('base64');
-      }
-    }
-  }
-  return spec;
 }
 function distFiles(dir) {
   const root = join(dir, 'ui', 'dist');
@@ -368,188 +348,9 @@ function distFiles(dir) {
   visit(root);
   return files;
 }
-// Scheduled jobs (spec/app.yaml `jobs`): each job's `code` bundled into one ES module, as the
-// engine bundles it for a local build (job_bundle.rs), sent as `jobs` (job id -> module text).
-// The script has no YAML library: it reads each item of the top-level `jobs:` list as one unit
-// (block style at any indentation, or flow `- { id: .., code: .. }` / `jobs: [ .. ]`) and takes
-// that item's `id` and `code`. The cloud checks that the jobs sent are exactly the spec's, so a
-// misread is refused there rather than published.
-const MAX_JOB = 1024 * 1024;
-const readFail = (why) => new Fail(`spec/app.yaml の jobs が読めません（${why}）`);
-/** `line` without its ` # comment` (a `#` outside quotes, at the start or after a space). */
-function stripComment(line) {
-  let quote = null;
-  for (let i = 0; i < line.length; i++) {
-    const c = line[i];
-    if (quote) {
-      if (quote === '"' && c === '\\') i++;
-      else if (c === quote) quote = null;
-    } else if (c === '"' || c === "'") {
-      quote = c;
-    } else if (c === '#' && (i === 0 || /\s/.test(line[i - 1]))) {
-      return line.slice(0, i).trimEnd();
-    }
-  }
-  return line.trimEnd();
-}
-/** Reads a quoted scalar at `text[i]`: `[value, next index]`. */
-function quoted(text, i) {
-  const q = text[i];
-  let value = '';
-  for (let j = i + 1; j < text.length; j++) {
-    const c = text[j];
-    if (q === "'" && c === "'") {
-      if (text[j + 1] === "'") { value += "'"; j++; continue; }
-      return [value, j + 1];
-    }
-    if (q === '"' && c === '"') return [value, j + 1];
-    if (q === '"' && c === '\\') {
-      const e = text[++j];
-      value += { n: '\n', t: '\t', '"': '"', '\\': '\\', '/': '/' }[e] ?? `\\${e}`;
-      continue;
-    }
-    value += c;
-  }
-  throw readFail('閉じていない引用符があります');
-}
-/** A YAML flow value (`{..}`, `[..]`, quoted or plain scalar) of the jobs block. */
-function parseFlow(text) {
-  let i = 0;
-  const space = () => { while (i < text.length && /\s/.test(text[i])) i++; };
-  const scalar = (stops) => {
-    space();
-    if (text[i] === '"' || text[i] === "'") { const [v, next] = quoted(text, i); i = next; return v; }
-    const start = i;
-    while (i < text.length && !stops.includes(text[i]) && !(text[i] === ':' && /[\s,}\]]/.test(text[i + 1] ?? ' '))) i++;
-    return text.slice(start, i).trim();
-  };
-  const value = () => {
-    space();
-    if (text[i] === '{') {
-      i++;
-      const map = {};
-      for (;;) {
-        space();
-        if (text[i] === '}') { i++; return map; }
-        const key = scalar(',}');
-        space();
-        if (text[i] !== ':') throw readFail(`${key} の値がありません`);
-        i++;
-        map[key] = value();
-        space();
-        if (text[i] === ',') i++;
-        else if (text[i] !== '}') throw readFail('{ } が閉じていません');
-      }
-    }
-    if (text[i] === '[') {
-      i++;
-      const list = [];
-      for (;;) {
-        space();
-        if (text[i] === ']') { i++; return list; }
-        list.push(value());
-        space();
-        if (text[i] === ',') i++;
-        else if (text[i] !== ']') throw readFail('[ ] が閉じていません');
-      }
-    }
-    return scalar(',}]');
-  };
-  const out = value();
-  space();
-  if (i < text.length) throw readFail(`読めない書き方です: ${text.slice(i, i + 40)}`);
-  return out;
-}
-const indentOf = (line) => line.length - line.trimStart().length;
-/** The `id` and `code` of a block-style mapping (keys at the first line's indentation). */
-function blockKeys(lines) {
-  const keys = {};
-  const first = lines.find((l) => l.trim());
-  if (first === undefined) return keys;
-  const indent = indentOf(first);
-  for (const line of lines) {
-    if (!line.trim() || indentOf(line) !== indent) continue;
-    const text = line.trim();
-    let key;
-    let rest;
-    if (text[0] === '"' || text[0] === "'") {
-      const [v, next] = quoted(text, 0);
-      key = v;
-      rest = text.slice(next).trimStart();
-      if (rest[0] !== ':') throw readFail(`読めない行です: ${text}`);
-      rest = rest.slice(1);
-    } else {
-      const m = text.match(/^([^:]+?)\s*:(?:\s|$)(.*)$/);
-      if (!m) throw readFail(`読めない行です: ${text}`);
-      key = m[1];
-      rest = m[2];
-    }
-    // Only `id` and `code` are read; a value on its own lines or a `|`, `&`.. form is not.
-    if (key !== 'id' && key !== 'code') continue;
-    const value = rest.trim();
-    keys[key] = /^["']/.test(value) ? parseFlow(value) : /^[|>&*!{[]/.test(value) ? undefined : value;
-  }
-  return keys;
-}
-/** The `[{id, code}]` of spec/app.yaml's `jobs:`, or `[]` when there is none. */
-function readJobs(text) {
-  const lines = text.split(/\r?\n/).map(stripComment);
-  // The key may be quoted (`"jobs":` or `'jobs':`), as YAML allows.
-  const key = /^(?:jobs|"jobs"|'jobs')\s*:/;
-  const start = lines.findIndex((l) => new RegExp(key.source + '(\\s|$)').test(l));
-  if (start < 0) return [];
-  const head = lines[start].replace(key, '').trim();
-  let items;
-  if (head) {
-    // `jobs: [ .. ]`, possibly over the indented lines that follow.
-    let flow = head;
-    for (let k = start + 1; k < lines.length && (!lines[k].trim() || indentOf(lines[k]) > 0); k++) flow += ` ${lines[k].trim()}`;
-    const list = parseFlow(flow);
-    if (!Array.isArray(list)) throw readFail('jobs は一覧にしてください');
-    items = list;
-  } else {
-    // Block style: the items are the `-` lines at the first item's indentation (0 included).
-    const body = [];
-    let itemIndent = null;
-    for (const line of lines.slice(start + 1)) {
-      if (!line.trim()) { body.push(line); continue; }
-      const indent = indentOf(line);
-      const dash = /^-(\s|$)/.test(line.trimStart());
-      if (itemIndent === null) {
-        if (!dash) { if (indent === 0) break; throw readFail('jobs の各ジョブは - で始めてください'); }
-        itemIndent = indent;
-      }
-      if (indent < itemIndent || (indent === itemIndent && !dash)) break;
-      body.push(line);
-    }
-    items = [];
-    for (const line of body) {
-      if (line.trim() && indentOf(line) === itemIndent) {
-        // `- key: v` becomes `  key: v`, so the item's keys line up.
-        items.push([' '.repeat(itemIndent + 1) + line.trimStart().slice(1)]);
-      } else if (items.length) {
-        items.at(-1).push(line);
-      }
-    }
-    items = items.map((item) => {
-      const first = item.find((l) => l.trim());
-      if (first === undefined) return null;
-      const text = first.trim();
-      if (text[0] === '{' || text[0] === '[') return parseFlow(item.map((l) => l.trim()).join(' '));
-      if (text[0] === '"' || text[0] === "'" || /^[^:]+?\s*:(\s|$)/.test(text)) return blockKeys(item);
-      return parseFlow(item.map((l) => l.trim()).join(' '));
-    });
-  }
-  return items.map((item, n) => {
-    const id = item && typeof item === 'object' && !Array.isArray(item) ? item.id : undefined;
-    const code = item && typeof item === 'object' && !Array.isArray(item) ? item.code : undefined;
-    if (typeof id !== 'string' || !id || typeof code !== 'string' || !code) {
-      throw readFail(`${n + 1} 番目のジョブ${typeof id === 'string' && id ? `（${id}）` : ''}に id と code を書いてください`);
-    }
-    return { id, code };
-  });
-}
-/** The real directories a job's bundle may read from: the app (`dir`, already real; packages
+// Bundle the same private entry point as the Rust CLI and cloud builder.
+const MAX_SERVER_BYTES = 1024 * 1024;
+/** The real directories the server bundle may read from: the app (`dir`, already real; packages
  * installed in it are inside it) and, outside it, only the AppBase SDK the app is linked to: a
  * package that says it is `@appbase/sdk`. */
 function allowedRoots(dir, modules) {
@@ -565,22 +366,22 @@ function allowedRoots(dir, modules) {
 /** Every input of esbuild's metafile (paths relative to `cwd`) must be a file under one of
  * `roots`, links followed. esbuild's `<..>` virtual inputs are refused, except a `data:` URL
  * import, whose text is part of the importing file that is itself checked. */
-function checkInputs(id, metafile, cwd, roots) {
+function checkInputs(metafile, cwd, roots) {
   let inputs;
   try { inputs = JSON.parse(metafile).inputs; } catch { inputs = null; }
-  if (!inputs || typeof inputs !== 'object') throw new Fail(`ジョブ ${id} を束ねたファイルの一覧を読めません`);
+  if (!inputs || typeof inputs !== 'object') throw new Fail(`サーバーコードを束ねたファイルの一覧を読めません`);
   for (const name of Object.keys(inputs)) {
     if (name.startsWith('<data:') && name.endsWith('>')) continue;
     let real = null;
     try { real = realpathSync(resolve(cwd, name)); if (!statSync(real).isFile()) real = null; } catch { real = null; }
     if (!real || !roots.some((root) => real.startsWith(root + sep))) {
-      throw new Fail(`ジョブ ${id} が読み込む ${name.slice(0, 300)} はアプリの外のファイルです。アプリの中のファイルと、アプリの外では AppBase の SDK（@appbase/sdk）だけを読み込めます`);
+      throw new Fail(`サーバーコードが読み込む ${name.slice(0, 300)} はアプリの外のファイルです。アプリの中のファイルと、アプリの外では AppBase の SDK（@appbase/sdk）だけを読み込めます`);
     }
   }
 }
 /** The npm packages a build takes in (#219), as {name, version} sorted by name then version
  * without repeats. With ui/.build-meta.json (esbuild's metafile, which the template's build.mjs
- * writes) newer than the build: each file it and the jobs took in from node_modules/, as
+ * writes) newer than the build: each file it and the server took in from node_modules/, as
  * ui/package-lock.json records that package (development ones too: they are served; links,
  * as the SDK, not). Without it: every package installed for use (not dev, not a link). The
  * engine reads them the same way (cloud/advisories.rs from_inputs and from_lockfile); both are
@@ -604,7 +405,7 @@ const lockPackage = (key, entry) => {
   if (at < 0 || !entry || typeof entry.version !== 'string') return null;
   return { name: typeof entry.name === 'string' ? entry.name : key.slice(at + 'node_modules/'.length), version: entry.version };
 };
-/** The lock key of the package an input path is in: from the first node_modules/ (a job's
+/** The lock key of the package an input path is in: from the first node_modules/ (the server's
  * inputs start with ui/) to the package's folder after the last one (@scope/name is two). */
 function packageKey(input) {
   const first = input.indexOf('node_modules/');
@@ -654,7 +455,7 @@ function usedPackages(dir, inputs) {
   return sortedPackages(seen);
 }
 /** What the build took in, when its metafile is there and not older than the build. */
-function buildPackages(dir, jobInputs) {
+function buildPackages(dir, serverInputs) {
   const meta = join(dir, UI_META);
   let st, built;
   try { st = lstatSync(meta); } catch { st = null; }
@@ -663,41 +464,34 @@ function buildPackages(dir, jobInputs) {
   let inputs;
   try { inputs = JSON.parse(readFileSync(meta, 'utf8')).inputs; } catch { inputs = null; }
   if (!inputs || typeof inputs !== 'object') throw new Fail('ui/.build-meta.json を読めません。cd ui && npm run build し直してください');
-  return usedPackages(dir, [...Object.keys(inputs), ...jobInputs]);
+  return usedPackages(dir, [...Object.keys(inputs), ...serverInputs]);
 }
-function bundleJobs(dir, taken = []) {
-  const jobs = readJobs(readFileSync(join(dir, 'spec', 'app.yaml'), 'utf8'));
-  if (!jobs.length) return {};
+function bundleServer(dir, taken = []) {
   const modules = join(dir, 'ui', 'node_modules');
   const esbuild = join(modules, '.bin', process.platform === 'win32' ? 'esbuild.cmd' : 'esbuild');
-  if (!existsSync(esbuild)) throw new Fail('ジョブを束ねる esbuild がありません。ui で npm install してから公開してください');
+  if (!existsSync(esbuild)) throw new Fail('サーバーコードを束ねる esbuild がありません。ui で npm install してから公開してください');
   const roots = allowedRoots(dir, modules);
-  const out = mkdtempSync(join(tmpdir(), 'appbase-jobs-'));
+  const out = mkdtempSync(join(tmpdir(), 'appbase-server-'));
   try {
-    const bundled = {};
-    for (const job of jobs) {
-      if (!/^[a-z][a-z0-9_]{0,39}$/.test(job.id)) throw new Fail(`spec/app.yaml のジョブ ID が読めません: ${job.id}`);
-      let real;
-      try { real = realpathSync(resolve(dir, job.code)); } catch { throw new Fail(`ジョブ ${job.id} の code ${job.code} がありません`); }
-      if (!real.startsWith(dir + sep) || !lstatSync(real).isFile()) throw new Fail(`ジョブ ${job.id} の code ${job.code} はアプリの中のファイルにしてください`);
-      const target = join(out, `${job.id}.mjs`);
-      const meta = join(out, `${job.id}.meta.json`);
-      try {
-        execFileSync(esbuild, [real, '--bundle', '--platform=node', '--format=esm', '--target=node22', '--log-level=error', `--outfile=${target}`, `--metafile=${meta}`], {
-          cwd: dir, env: { ...process.env, NODE_PATH: modules }, stdio: ['ignore', 'ignore', 'pipe'], shell: process.platform === 'win32',
-        });
-      } catch (e) {
-        throw new Fail(`ジョブ ${job.id} を束ねられませんでした:\n${String(e.stderr || e.message).trim().slice(0, 4000)}`);
-      }
-      let metafile;
-      try { metafile = readFileSync(meta, 'utf8'); } catch { throw new Fail(`ジョブ ${job.id} を束ねたファイルの一覧を読めません`); }
-      checkInputs(job.id, metafile, dir, roots);
-      taken.push(...Object.keys(JSON.parse(metafile).inputs));
-      const bytes = readFileSync(target);
-      if (bytes.length > MAX_JOB) throw new Fail(`ジョブ ${job.id} を束ねたコードが ${bytes.length} バイトで、上限の 1 MiB を超えています`);
-      bundled[job.id] = bytes.toString('utf8');
+    const entry = join(dir, 'server', 'index.ts');
+    if (!lstatSync(entry, { throwIfNoEntry: false })?.isFile()) throw new Fail('server/index.ts がありません');
+    const target = join(out, 'server.js');
+    const meta = join(out, 'server.meta.json');
+    try {
+      execFileSync(esbuild, [entry, '--bundle', '--platform=neutral', '--format=iife',
+        '--global-name=appbaseServer', '--target=es2022', '--main-fields=module,main', '--log-level=error',
+        `--outfile=${target}`, `--metafile=${meta}`], {
+        cwd: dir, env: { ...process.env, NODE_PATH: modules }, stdio: ['ignore', 'ignore', 'pipe'], shell: process.platform === 'win32',
+      });
+    } catch (e) {
+      throw new Fail(`server/index.ts をビルドできませんでした。\n${String(e.stderr || e.message).slice(0, 1600)}`);
     }
-    return bundled;
+    const metafile = readFileSync(meta, 'utf8');
+    checkInputs(metafile, dir, roots);
+    taken.push(...Object.keys(JSON.parse(metafile).inputs));
+    const bytes = readFileSync(target);
+    if (!bytes.length || bytes.length > MAX_SERVER_BYTES) throw new Fail('server.js のサイズを確認してください（1 MiB まで）');
+    return bytes.toString('utf8');
   } finally {
     rmSync(out, { recursive: true, force: true });
   }
@@ -722,12 +516,12 @@ function create(dirArg, flags) {
   try {
     cpSync(join(assets, 'template'), tmp, { recursive: true });
     cpSync(join(assets, 'sdk'), join(tmp, 'ui', 'vendor', 'appbase-sdk'), { recursive: true });
-    const reference = readFileSync(join(assets, 'spec-README.md'), 'utf8');
-    // The separate references the AppSpec core points to (reference/<name>.md, beside AGENTS.md).
-    cpSync(join(assets, 'spec-reference'), join(tmp, 'reference'), { recursive: true });
-    // The display name is quoted for each format it lands in: a YAML (JSON) string, HTML text.
+    const reference = readFileSync(join(assets, 'server-README.md'), 'utf8');
+    // Server and UI reference files (reference/<name>.md, beside AGENTS.md).
+    cpSync(join(assets, 'server-reference'), join(tmp, 'reference'), { recursive: true });
+    // The display name is quoted for each format it lands in: a JSON string, HTML text.
     const html = name.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
-    const named = { 'spec/app.yaml': JSON.stringify(name), 'ui/public/index.html': html };
+    const named = { 'app.json': JSON.stringify(name).slice(1,-1), 'ui/public/index.html': html };
     // Fixed edits of the template first, then every placeholder in one pass with a callback:
     // an inserted value is never read as a replacement pattern ($&) nor replaced again.
     const fill = (file, more = []) => {
@@ -737,18 +531,15 @@ function create(dirArg, flags) {
         if (!text.includes(from)) throw new Fail(`ひな形が想定と違います（${file}）。プラグインを更新してください`);
         text = text.split(from).join(to);
       }
-      const values = { APP_ID: id, APP_NAME: named[file] ?? name, SDK_DIR: 'vendor/appbase-sdk', SPEC_REFERENCE: reference };
-      text = text.replace(/__(APP_ID|APP_NAME|SDK_DIR|SPEC_REFERENCE)__/g, (_, key) => values[key]);
+      const values = { APP_ID: id, APP_NAME: named[file] ?? name, SDK_DIR: 'vendor/appbase-sdk', SERVER_REFERENCE: reference };
+      text = text.replace(/__(APP_ID|APP_NAME|SDK_DIR|SERVER_REFERENCE)__/g, (_, key) => values[key]);
       writeFileSync(path, text);
     };
-    fill('spec/app.yaml');
+    fill('app.json');
     fill('ui/public/index.html');
-    // The spec is checked by the cloud (appbase.mjs check), not by a local engine.
+    // The app.json is checked by the cloud (appbase.mjs check), not by a local engine.
     fill('ui/package.json', [['"\\"__APPBASE_BIN__\\" check .. && ', '"']]);
-    fill('AGENTS.md', [[
-      'run `cd ui && npm run check` (validates spec/, type-checks and builds\n  the UI)',
-      'run the AppBase skill\'s `appbase.mjs check .` (the cloud validates spec/, type-checks\n  and builds the UI)',
-    ]]);
+    fill('AGENTS.md');
     fill('docs/app.md');
     writeAppBaseConfig(tmp, DEFAULT_TOOLCHAIN);
     if (!flags['no-install']) npm(join(tmp, 'ui'), ['install', '--no-audit', '--no-fund']);
@@ -763,7 +554,7 @@ function create(dirArg, flags) {
     rmSync(tmp, { recursive: true, force: true });
     throw e;
   }
-  say(`作りました: ${dir}（アプリ ID: ${id}）`, '次: spec/・ui/src/・docs/app.md を書き、appbase.mjs check で検査してください。');
+  say(`作りました: ${dir}（アプリ ID: ${id}）`, '次: app.json・server/・ui/src/・docs/app.md を書き、appbase.mjs check で検査してください。');
 }
 
 function collectDocs(dir) {
@@ -807,7 +598,7 @@ function collectDocs(dir) {
   return out;
 }
 
-// The app's tests: the files of tests/ named *.yaml (not those starting with _ or .), as the
+// The app's tests: the files of tests/ named *.js (not those starting with _ or .), as the
 // local `appbase test` runs them. Other entries of tests/ are neither read nor sent.
 function collectTests(dir) {
   const root = join(dir, 'tests');
@@ -819,10 +610,10 @@ function collectTests(dir) {
   let count = 0;
   let total = 0;
   for (const entry of readdirSync(root, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
-    if (entry.name.startsWith('_') || entry.name.startsWith('.') || !entry.name.endsWith('.yaml')) continue;
+    if (entry.name.startsWith('_') || entry.name.startsWith('.') || !entry.name.endsWith('.js')) continue;
     if (!entry.isFile()) throw new Fail(`tests/${entry.name} は通常のファイルにしてください（リンクやフォルダは使えません）`);
-    if (!TEST_NAME_RE.test(entry.name) || entry.name.length > 120) {
-      throw new Fail(`tests/${entry.name} の名前に使えない文字があります（英数字・_・-・. で 120 文字まで、.yaml で終わる）`);
+    if (!TEST_NAME_RE.test(entry.name) || entry.name.includes('..') || entry.name.length > 120) {
+      throw new Fail(`tests/${entry.name} の名前に使えない文字があります（英数字・_・-・. で 120 文字まで、.. は不可、.js で終わる）`);
     }
     count += 1;
     if (count > MAX_TEST_FILES) throw new Fail(`tests/ のテストが上限（${MAX_TEST_FILES} ファイル）を超えています`);
@@ -836,7 +627,7 @@ function collectTests(dir) {
 }
 
 // A folder with tests says so in appbase.json (tests_format), so a plugin that does not know
-// tests refuses the folder instead of publishing it without them (docs/design/server-tests.md §3).
+// tests refuses the folder instead of publishing it without them (docs/server-runtime.md).
 function markTests(dir, cfg, tests) {
   if (!cfg || cfg.testsFormat || !Object.keys(tests).length) return;
   writeAppBaseConfig(dir, cfg.toolchain);
@@ -844,7 +635,7 @@ function markTests(dir, cfg, tests) {
 }
 
 const RESULT_TEXT = { passed: '通過', failed: '失敗', unknown: '不明' };
-const UNKNOWN_TEXT = { seed: 'seed の手順（まだクラウドで流せません）', time: '時間切れ' };
+const UNKNOWN_TEXT = { time: '時間切れ', deadline: '時間切れ' };
 
 // The redacted results (file, step, kind of check, field, status codes; never values).
 function printTestReport(report, indent = '') {
@@ -934,28 +725,32 @@ function printDocCheck(dc) {
 
 async function check(dirArg, flags) {
   const dir = appDir(dirArg);
-  const spec = specSources(dir);
+  const app = settingsText(dir);
+  const icon = requireIcon(dir);
+  npm(join(dir, 'ui'), ['run', 'check']);
+  const server = bundleServer(dir);
   const docs = collectDocs(dir);
   const propertyKeys = extractPropertyKeys(dir);
   const tests = collectTests(dir);
   markTests(dir, readAppBaseConfig(dir), tests);
-  const body = { spec };
+  const body = { app };
   if (Object.keys(docs).length) body.docs = docs;
   if (propertyKeys.length) body.property_keys = propertyKeys;
   const hasTests = Object.keys(tests).length > 0;
-  const withTests = hasTests ? { ...body, tests } : body;
+  const withServer = { ...body, server };
+  const withTests = hasTests ? { ...withServer, tests } : withServer;
   let ok = true;
   let testsFailed = false;
-  const specOnly = { spec };
+  const settingsOnly = { app };
   const fits = (b) => Buffer.byteLength(JSON.stringify(b), 'utf8') <= MAX_JSON;
-  const sendBody = fits(withTests) ? withTests : fits(body) ? body : (fits(specOnly) ? specOnly : null);
+  const sendBody = fits(withTests) ? withTests : fits(withServer) ? withServer : fits(body) ? body : (fits(settingsOnly) ? settingsOnly : null);
   if (!sendBody) {
-    say('spec が大きいため、事前の検査は省きます（公開のときに同じ検査が行われます）。');
+    say('app.json が大きいため、事前の検査は省きます（公開のときに同じ検査が行われます）。');
   } else {
     if (hasTests && sendBody !== withTests) {
       say('テストを含めると大きすぎるため、check ではテストを流しません。stage のクラウドビルドの後に流れるので、結果は appbase.mjs status で確かめてください。');
     }
-    if (sendBody === specOnly && body !== specOnly) {
+    if (sendBody === settingsOnly && body !== settingsOnly) {
       say('docs/ が大きいため、ドキュメントの事前検査は省きます（stage のクラウドビルド時に検査されます）。');
     }
     const site = currentSite(flags);
@@ -963,19 +758,14 @@ async function check(dirArg, flags) {
     for (const e of data.errors || []) say(`エラー: ${e}`);
     for (const w of data.warnings || []) say(`注意: ${formatWarning(w)}`);
     printDocCheck(data.doc_check);
-    // Rights: findings always, the whole list (who may see and change what) with --rights.
-    const findings = data.rights?.findings || [];
-    for (const f of findings) say(`${f.level === 'error' ? '権限の誤り' : '権限の確認'}: ${f.text}`);
-    if (flags.rights && typeof data.rights_text === 'string') say('', '権限の一覧:', data.rights_text.trimEnd());
     ok = data.ok;
-    say(ok ? `spec の検査に合格しました（${data.app}）。` : 'spec の検査でエラーがありました。');
+    say(ok ? `app.json の検査に合格しました（${data.app}）。` : 'app.json の検査でエラーがありました。');
     printCheckTests(data.tests);
     testsFailed = data.tests?.state === 'done' && data.tests.failed > 0;
   }
-  if (!flags['spec-only']) npm(join(dir, 'ui'), ['run', 'check']);
-  if (!ok) throw new Fail('spec を直してから、もう一度 check してください');
-  if (testsFailed) throw new Fail('テストが失敗しました。spec の誤りか、テストの期待が古いかを利用者に業務の言葉で確かめてから直してください');
-  say(`アイコン: ${requireIcon(dir)}`);
+  if (!ok) throw new Fail('app.json を直してから、もう一度 check してください');
+  if (testsFailed) throw new Fail('テストが失敗しました。サーバーの処理の誤りか、テストの期待が古いかを利用者に業務の言葉で確かめてから直してください');
+  say(`アイコン: ${icon}`);
 }
 
 // Outside connections the tenant's policy does not allow yet: one request per connection, decided
@@ -986,8 +776,8 @@ const REQUEST_STATES = { pending: '申請中', approved: '承認済み', rejecte
 async function request(dirArg, flags) {
   const dir = appDir(dirArg);
   const app = appId(dir);
-  const body = { spec: specSources(dir) };
-  if (Buffer.byteLength(JSON.stringify(body), 'utf8') > MAX_JSON) throw new Fail('spec が大きすぎて申請を送れません（60 KiB まで）');
+  const body = { app: settingsText(dir) };
+  if (Buffer.byteLength(JSON.stringify(body), 'utf8') > MAX_JSON) throw new Fail('app.json が大きすぎて申請を送れません（60 KiB まで）');
   const site = currentSite(flags);
   const { data } = await call(site, 'POST', `/apps/${app}/external-access-requests`, body, { token: tokenFor(site) });
   const allowed = data?.allowed || [];
@@ -999,9 +789,9 @@ async function request(dirArg, flags) {
 }
 
 // Outside reads with members' tokens (docs/app-api-mcp-design.md 4): the app owner requests what one
-// environment exposes (summaries and lists), checked against the build it runs now; a tenant
-// administrator approves AppBase's plain description on the organization page.
-const EXPOSURE_KEYS = ['env', 'description', 'summaries', 'lists'];
+// environment exposes (read-only functions) for the running build. An administrator
+// reviews their names and descriptions on the organization page.
+const EXPOSURE_KEYS = ['env', 'description', 'reads'];
 const EXPOSURE_STATES = { pending: '許可待ち', approved: '許可済み', rejected: '却下', withdrawn: '取り下げ', revoked: '取り消し済み' };
 const ENV_LABELS = { staging: 'ステージング', prod: '本番' };
 
@@ -1066,7 +856,7 @@ function externalAccessHelp(e) {
   console.error('appbase: appbase.mjs request <アプリのフォルダ> で申請し、テナントの管理者の承認を待ってから、もう一度実行してください');
 }
 
-// ---- cloud source builds (appbase.json / migrate / pull) ---------------------------------
+// ---- cloud source builds (appbase.json / pull) ---------------------------------
 function readAppBaseConfig(dir) {
   const path = join(dir, 'appbase.json');
   let st;
@@ -1088,7 +878,7 @@ function readAppBaseConfig(dir) {
 
 // appbase.json: the toolchain, and tests_format when the folder has (or may get back) tests: a
 // folder this plugin made or pulled, or one with tests/. A plugin that does not know tests
-// refuses such a folder instead of publishing it without them (docs/design/server-tests.md §3).
+// refuses such a folder instead of publishing it without them (docs/server-runtime.md).
 function writeAppBaseConfig(dir, toolchain, tests = true) {
   const cfg = tests ? { toolchain, tests_format: TESTS_FORMAT } : { toolchain };
   writeFileSync(join(dir, 'appbase.json'), JSON.stringify(cfg, null, 2) + '\n');
@@ -1100,17 +890,6 @@ function toolchainAssetDir(toolchain) {
     throw new Fail(`このプラグインはツールチェーン ${toolchain} に対応していません。プラグインを更新してください`);
   }
   return dir;
-}
-
-function readAppName(text, fallback) {
-  const line = text.split(/\r?\n/).find((l) => /^name\s*:/.test(l));
-  if (!line) return fallback;
-  let value = line.replace(/^name\s*:\s*/, '').replace(/\s+#.*$/, '').trim();
-  if (value.startsWith('"') && value.endsWith('"')) {
-    try { return JSON.parse(value); } catch { /* fall through */ }
-  }
-  if (value.startsWith("'") && value.endsWith("'")) return value.slice(1, -1).replace(/''/g, "'");
-  return value || fallback;
 }
 
 function isSafeRelPath(rel) {
@@ -1191,13 +970,13 @@ function collectSourceUpload(dir, toolchain) {
   if (!('main.tsx' in ui_src)) throw new Fail('ui/src/main.tsx がありません');
   const server = collectTextTree(join(dir, 'server'), 'server', SERVER_EXTS, state);
   const ui_public = collectPublicFiles(dir);
-  const spec = specSources(dir);
+  const app = settingsText(dir);
   const docs = collectDocs(dir);
   const tests = collectTests(dir);
   const hasDocs = Object.keys(docs).length > 0;
   const hasTests = Object.keys(tests).length > 0;
-  const payload = { format: hasTests ? 3 : hasDocs ? 2 : 1, toolchain, spec, ui_src, ui_public };
-  if (Object.keys(server).length) payload.server = server;
+  const payload = { format: hasTests ? 3 : hasDocs ? 2 : 1, toolchain, app, ui_src, ui_public, server };
+  if (!Object.hasOwn(server, 'index.ts')) throw new Fail('server/index.ts がありません');
   if (hasDocs) payload.docs = docs;
   if (hasTests) payload.tests = tests;
   return payload;
@@ -1212,46 +991,6 @@ function buildErrorHelp(e) {
   }
 }
 
-const LEGACY_STANDARD_BUILDS = [
-  `import { build } from "esbuild";
-import { cpSync, mkdirSync, rmSync } from "node:fs";
-
-rmSync("dist", { recursive: true, force: true });
-mkdirSync("dist");
-await build({
-  entryPoints: ["src/main.tsx"],
-  bundle: true,
-  minify: true,
-  format: "esm",
-  target: "es2022",
-  outfile: "dist/app.js",
-  logLevel: "warning",
-});
-cpSync("public", "dist", { recursive: true });`,
-  `import { build } from "esbuild";
-import { cpSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-
-rmSync("dist", { recursive: true, force: true });
-mkdirSync("dist");
-const result = await build({
-  entryPoints: ["src/main.tsx"],
-  bundle: true,
-  minify: true,
-  format: "esm",
-  target: "es2022",
-  outfile: "dist/app.js",
-  logLevel: "warning",
-  metafile: true,
-});
-// What the build took in: publishing checks only these packages for known vulnerabilities.
-writeFileSync(".build-meta.json", JSON.stringify(result.metafile));
-cpSync("public", "dist", { recursive: true });`,
-];
-
-function normalizeSourceText(text) {
-  return text.replace(/\r\n/g, '\n').trim();
-}
-
 function assertRealSourceDirs(dir) {
   for (const rel of ['ui', 'ui/src', 'ui/public']) {
     const st = lstatSync(join(dir, rel), { throwIfNoEntry: false });
@@ -1262,57 +1001,6 @@ function assertRealSourceDirs(dir) {
   const srv = lstatSync(join(dir, 'server'), { throwIfNoEntry: false });
   if (srv && !srv.isDirectory()) {
     throw new Fail(`server は実際のフォルダである必要があります（リンクは使えません）: ${dir}`);
-  }
-}
-
-function migrate(dirArg) {
-  const dir = appDir(dirArg);
-  const docsPath = join(dir, 'docs');
-  const docsSt = lstatSync(docsPath, { throwIfNoEntry: false });
-  if (docsSt && !docsSt.isDirectory()) {
-    throw new Fail(`docs は実際のフォルダである必要があります（リンクは使えません）: ${dir}`);
-  }
-  const hasAppDoc = lstatSync(join(dir, 'docs', 'app.md'), { throwIfNoEntry: false })?.isFile();
-  const existing = readAppBaseConfig(dir);
-  if (existing) {
-    say(`すでにオンラインソースビルドへ移行済みです（appbase.json: toolchain ${existing.toolchain}）。`);
-    if (!hasAppDoc) {
-      say('案内: docs/app.md がまだありません。AI に既存コードから下書きを作成してもらってから本番公開してください。');
-    }
-    return;
-  }
-  const tcDir = toolchainAssetDir(DEFAULT_TOOLCHAIN);
-  assertRealSourceDirs(dir);
-  regularTree(join(dir, 'ui', 'src'));
-  regularTree(join(dir, 'ui', 'public'));
-  const pkgPath = join(dir, 'ui', 'package.json');
-  if (!lstatSync(pkgPath, { throwIfNoEntry: false })?.isFile()) throw new Fail('ui/package.json がありません');
-  const stdPkg = JSON.parse(readFileSync(join(tcDir, 'ui', 'package.json'), 'utf8'));
-  const appPkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
-  const allowedDeps = new Set(Object.keys(stdPkg.dependencies || {}));
-  const allowedDev = new Set(Object.keys(stdPkg.devDependencies || {}));
-  const extraDeps = Object.keys(appPkg.dependencies || {}).filter((k) => !allowedDeps.has(k));
-  const extraDev = Object.keys(appPkg.devDependencies || {}).filter((k) => !allowedDev.has(k));
-  if (extraDeps.length || extraDev.length) {
-    throw new Fail(
-      `標準テンプレートにない依存パッケージがあります（${[...extraDeps, ...extraDev].join('、')}）。クラウドビルドでは固定ライブラリ（React・@appbase/sdk）のみ使えるため、外してから migrate してください`,
-    );
-  }
-  const buildPath = join(dir, 'ui', 'build.mjs');
-  if (!lstatSync(buildPath, { throwIfNoEntry: false })?.isFile()) throw new Fail('ui/build.mjs がありません');
-  const stdBuild = normalizeSourceText(readFileSync(join(tcDir, 'ui', 'build.mjs'), 'utf8'));
-  const appBuild = normalizeSourceText(readFileSync(buildPath, 'utf8'));
-  if (appBuild !== stdBuild) {
-    if (LEGACY_STANDARD_BUILDS.includes(appBuild)) {
-      writeFileSync(buildPath, stdBuild + '\n');
-    } else {
-      throw new Fail('ui/build.mjs が標準テンプレートから変更されています。クラウドビルドは標準規約（ui/src/main.tsx・ui/src/<id>/main.tsx）でビルドするため、ui/build.mjs を標準構成へ戻してから migrate してください');
-    }
-  }
-  writeAppBaseConfig(dir, DEFAULT_TOOLCHAIN, Object.keys(collectTests(dir)).length > 0);
-  say(`オンラインソースビルド（toolchain: ${DEFAULT_TOOLCHAIN}）へ移行しました（appbase.json を作成）。`, '次回から appbase.mjs stage でソースをクラウドに保存してビルドします。');
-  if (!hasAppDoc) {
-    say('案内: docs/app.md がまだありません。AI に既存コードから下書きを作成してもらってから本番公開してください。');
   }
 }
 
@@ -1392,10 +1080,9 @@ async function pull(appArg, outArg, flags) {
     writeFileSync(dest, content);
   };
   try {
-    for (const [rel, text] of Object.entries(archive.spec || {})) {
-      const content = rel.startsWith('templates/assets/') ? Buffer.from(text, 'base64') : text;
-      writeSafe(join(tmp, 'spec'), rel, content);
-    }
+    if (typeof archive.app !== 'string' || readAppId(archive.app) !== appArg) throw new Fail('アプリ ID が一致しません');
+    if (typeof archive.server?.['index.ts'] !== 'string') throw new Fail('server/index.ts が見つかりません');
+    writeSafe(tmp, 'app.json', archive.app);
     for (const [rel, text] of Object.entries(archive.ui_src || {})) {
       writeSafe(join(tmp, 'ui', 'src'), rel, text);
     }
@@ -1417,7 +1104,7 @@ async function pull(appArg, outArg, flags) {
     }
     const seenTestLower = new Set();
     for (const [name, text] of testEntries) {
-      if (typeof text !== 'string' || text.includes('\0') || !TEST_NAME_RE.test(name) || name.length > 120) {
+      if (typeof text !== 'string' || text.includes('\0') || !TEST_NAME_RE.test(name) || name.includes('..') || name.length > 120) {
         throw new Fail(`アーカイブに不正なテストがあります: ${name}`);
       }
       const lower = name.toLowerCase();
@@ -1427,20 +1114,19 @@ async function pull(appArg, outArg, flags) {
     }
     cpSync(join(tcDir, 'ui'), join(tmp, 'ui'), { recursive: true });
     cpSync(join(tcDir, 'sdk'), join(tmp, 'ui', 'vendor', 'appbase-sdk'), { recursive: true });
+    if (!existsSync(join(tmp, 'server', 'tsconfig.json')) && existsSync(join(tcDir, 'server', 'tsconfig.json'))) {
+      cpSync(join(tcDir, 'server', 'tsconfig.json'), join(tmp, 'server', 'tsconfig.json'));
+    }
     writeAppBaseConfig(tmp, data.toolchain);
-    const reference = readFileSync(join(assets, 'spec-README.md'), 'utf8');
-    cpSync(join(assets, 'spec-reference'), join(tmp, 'reference'), { recursive: true });
-    const appName = readAppName(archive.spec?.['app.yaml'] || '', appArg);
+    const reference = readFileSync(join(assets, 'server-README.md'), 'utf8');
+    cpSync(join(assets, 'server-reference'), join(tmp, 'reference'), { recursive: true });
+    const appName = readSettings(archive.app).name || appArg;
     const tplAgents = readFileSync(join(assets, 'template', 'AGENTS.md'), 'utf8')
-      .replace(
-        'run `cd ui && npm run check` (validates spec/, type-checks and builds\n  the UI)',
-        'run the AppBase skill\'s `appbase.mjs check .` (the cloud validates spec/, type-checks\n  and builds the UI)',
-      )
-      .replace(/__(APP_ID|APP_NAME|SDK_DIR|SPEC_REFERENCE)__/g, (_, key) => ({
+      .replace(/__(APP_ID|APP_NAME|SDK_DIR|SERVER_REFERENCE)__/g, (_, key) => ({
         APP_ID: appArg,
         APP_NAME: appName,
         SDK_DIR: 'vendor/appbase-sdk',
-        SPEC_REFERENCE: reference,
+        SERVER_REFERENCE: reference,
       })[key]);
     writeFileSync(join(tmp, 'AGENTS.md'), tplAgents);
     if (existsSync(join(assets, 'template', 'CLAUDE.md'))) {
@@ -1513,20 +1199,18 @@ async function stage(dirArg, flags) {
     return;
   }
 
-  // Legacy path (workspace without appbase.json): build locally and upload {spec, files, jobs, packages}.
-  // A legacy upload carries no tests: stop rather than publish without them (#299).
+
+  // Package a local build when the project manages its own npm dependencies.
   if (Object.keys(collectTests(dir)).length) {
-    throw new Fail(`このフォルダはまだ旧形式のため、tests/ のテストを公開物に含められません。先に appbase.mjs migrate ${dirArg || '.'} で移行してから stage してください`);
+    throw new Fail('テスト付きの公開には appbase.json でクラウドビルドの設定を指定してください');
   }
   if (!flags['no-build']) npm(join(dir, 'ui'), ['run', 'check']);
   const builtDir = appDir(dirArg, { dist: true });
   const app = appId(builtDir);
   requireIcon(builtDir, { dist: true });
-  const jobInputs = [];
-  const jobs = bundleJobs(builtDir, jobInputs);
-  const source = { spec: specSources(builtDir), files: distFiles(builtDir) };
-  if (Object.keys(jobs).length) source.jobs = jobs;
-  source.packages = buildPackages(builtDir, jobInputs);
+  const serverInputs = [];
+  const source = { app: settingsText(builtDir), files: distFiles(builtDir), server: bundleServer(builtDir, serverInputs) };
+  source.packages = buildPackages(builtDir, serverInputs);
   const bytes = Buffer.from(JSON.stringify(source));
   if (bytes.length > MAX_BUNDLE) throw new Fail('ビルドが大きすぎます（16 MiB まで）');
   const digest = sha256(bytes);
@@ -1543,7 +1227,6 @@ async function stage(dirArg, flags) {
   try {
     const { data } = await call(site, 'POST', `/apps/${app}/stage`, { upload_id: upload.upload_id, notes }, { token });
     published(data);
-    say('案内: このフォルダはまだ旧形式（ビルド済みアップロード）です。オンラインソース管理へ移行するには appbase.mjs migrate <アプリのフォルダ> を実行してください。');
   } catch (e) {
     if (!unknown(e)) throw e;
     await afterUnknown(site, token, app, e, 'stage');
@@ -1600,7 +1283,7 @@ function report(data) {
 
 const TESTS_STATE = { none: 'テストなし', running: '実行中', pending: '結果待ち（今のエンジンでの結果がまだありません）', unavailable: 'このセルではまだ流せません' };
 
-// Staging's tests (docs/design/server-tests.md §4) and whether production may take staging now.
+// Staging's tests (docs/server-runtime.md) and whether production may take staging now.
 function reportTests(t, app) {
   if (!t || typeof t !== 'object') return;
   const s = t.staging;
@@ -1631,7 +1314,7 @@ const unknown = (e) => (!e.status || e.status === 502 || e.status === 503 || e.s
 function promoteDocHelp(e) {
   if (e?.code === 'tests_failed') {
     printTestReport(e.details?.report ?? e.details);
-    console.error('appbase: テストが失敗したため本番に出していません。今回の変更でその決まりを変えたいのかを利用者に業務の言葉で確かめ、spec かテストを直して stage からやり直してください');
+    console.error('appbase: テストが失敗したため本番に出していません。今回の変更でその決まりを変えたいのかを利用者に業務の言葉で確かめ、サーバーの処理・app.json・テストを直して stage からやり直してください');
     return;
   }
   if (e?.code === 'tests_pending') {
@@ -1764,11 +1447,10 @@ function csvField(value) {
   return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 }
 
-function formatRecordsCsv(hasStates, fields, records) {
-  const headers = ['id', ...(hasStates ? ['state'] : []), ...fields.map((f) => f.id), 'created_at', 'updated_at'];
-  const lines = [headers.map((h) => csvField(h)).join(',')];
-  for (const rec of records) {
-    lines.push(headers.map((h) => csvField(rec?.[h] ?? null)).join(','));
+function formatRecordsCsv(records) {
+  const lines = ['id,data'];
+  for (const { id, revision, created_at, updated_at, ...data } of records) {
+    lines.push([csvField(id), csvField(JSON.stringify(data))].join(','));
   }
   return '\uFEFF' + lines.join('\r\n') + '\r\n';
 }
@@ -1850,11 +1532,11 @@ function findUnsafeJsonNumber(rawText) {
 
 async function exportData(app, flags) {
   if (!app || !/^[a-z][a-z0-9_]{0,62}$/.test(app)) {
-    throw new Fail('使い方: appbase.mjs export <アプリID> --entity <エンティティID> [--env staging|prod] [--format json|csv] [--out <パス>]');
+    throw new Fail('使い方: appbase.mjs export <アプリID> --table <テーブルID> [--env staging|prod] [--format json|csv] [--out <パス>]');
   }
-  const entity = flags.entity;
-  if (!entity || !/^[a-z][a-z0-9_]{0,63}$/.test(entity)) {
-    throw new Fail('エンティティ ID（--entity <エンティティID>）を指定してください');
+  const table = flags.table;
+  if (!table || !/^[a-z][a-zA-Z0-9_]{0,63}$/.test(table)) {
+    throw new Fail('テーブル ID（--table <テーブルID>）を指定してください');
   }
   const env = flags.env || 'staging';
   if (!['staging', 'prod'].includes(env)) throw new Fail('--env は staging か prod を指定してください');
@@ -1865,15 +1547,13 @@ async function exportData(app, flags) {
   const token = tokenFor(site);
   const records = [];
   let after = null;
-  let hasStates = false;
-  let fields = null;
   for (let page = 0; page < 10000; page++) {
     const query = new URLSearchParams({ format: 'json', limit: '500' });
     if (after) query.set('after', after);
     let data;
     let text;
     try {
-      ({ data, text } = await call(site, 'GET', `/apps/${app}/${env}/entities/${entity}/export?${query}`, undefined, { token }));
+      ({ data, text } = await call(site, 'GET', `/apps/${app}/${env}/tables/${table}/export?${query}`, undefined, { token }));
     } catch (e) {
       throw withDataScopeHint(site, e);
     }
@@ -1887,17 +1567,13 @@ async function exportData(app, flags) {
     if (!data || typeof data !== 'object' || Array.isArray(data)
       || !Array.isArray(data.records) || typeof data.has_more !== 'boolean'
       || !data.records.every((r) => Boolean(r) && typeof r === 'object' && !Array.isArray(r) && typeof r.id === 'string' && r.id.length > 0)
-      || (page === 0 && (typeof data.has_states !== 'boolean' || !Array.isArray(data.fields)))) {
+    ) {
       throw new Fail('エクスポート応答の形式が正しくありません');
-    }
-    if (page === 0) {
-      hasStates = data.has_states;
-      fields = data.fields;
     }
     records.push(...data.records);
     if (!data.has_more) {
       const output = format === 'csv'
-        ? formatRecordsCsv(hasStates, fields || [], records)
+        ? formatRecordsCsv(records)
         : JSON.stringify(records, null, 2) + '\n';
       if (flags.out) {
         writeFileSync(flags.out, output, 'utf8');
@@ -2029,7 +1705,6 @@ async function main() {
       return report(data);
     }
     case 'new': return create(args[0], flags);
-    case 'migrate': return migrate(args[0]);
     case 'pull': return pull(args[0], args[1], flags);
     case 'check': return check(args[0], flags);
     case 'verify-ui': {
