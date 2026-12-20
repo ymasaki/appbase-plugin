@@ -4,7 +4,7 @@
 
 クラウドでは画面と Webhook を受ける Lambda、定期実行・管理画面トリガーを担当する専用 Lambda の中で AppBase が QuickJS を呼びます。ローカルでは同じエンジンを使います。呼び出すたびに WebAssembly のメモリと JavaScript の実行環境を作り直します。前回の変数は残りません。上限は画面・Webhook・読み取り等が1回20秒、定期実行・管理画面トリガーが1回6分です。DB・通信の待ち時間も含みます。
 
-標準の配列、オブジェクト、正規表現、日付、JSON、Promise、async/await を使えます。OS のファイルや環境変数、Node.js の組み込みモジュール、DOM、タイマーは使えません。すべての非同期処理を `await` します。ファイルをまたぐ関数は静的に import します。
+標準の配列、オブジェクト、正規表現、日付、JSON、Promise、async/await、および `TextEncoder`・`TextDecoder`（UTF-8）・`atob`・`btoa`・`URL`・`URLSearchParams` を使えます。OS のファイルや環境変数、Node.js の組み込みモジュール、DOM、タイマーは使えません。すべての非同期処理を `await` します。ファイルをまたぐ関数は静的に import します。
 
 ## 入口の選び方
 
@@ -108,6 +108,21 @@ return db.transaction(async tx => {
 ```
 
 `await tx.notify({ roles: ["manager"], title: "申請が届きました" })` で、指定した役割の人への通知を同時に予約できます。画面から操作した本人は宛先から外れます。`tx.generate({ kind, design, data, fileName, then })` で CSV や PDF の作成を予約します。`then` は `reports` の関数名です。外部への送信は [送信予約](connections.md) を使います。更新結果が不明なときは、保存済みの内容と履歴を調べてから再操作します。
+
+## ファイルストレージ・ZIP・変換・環境設定値
+
+`ctx.files` でアプリ環境のファイルストレージを直接扱えます（S3/DB I/O を伴うため `db.transaction` の外で呼びます。`webhooks`・`reports` は開始時からトランザクションを保持するため利用できず、`reads`/`downloads` では参照系のみ利用可能）。対応種別は PDF・PNG・JPEG・WebP・CSV・XLSX・PPTX・ZIP・テキスト・JSON・XML・汎用バイナリ（最大 25 MiB）です。ブラウザからのアップロードは MIME 型で判定します。サーバーで保存するときは HTML・SVG・JavaScript の MIME 型と保存先の拡張子を拒否します。
+
+- `ctx.files.fetch(url, options?)`: 許可済み接続先から外部ファイル（最大 25 MiB、タイムアウト最大 60 秒かつ関数残り期限内）を直接ストレージへ保存し、`{ status, ok, headers, file }` を返します。
+- `ctx.files.save({ name, type?, data })`: 文字列・`Uint8Array`・`ArrayBuffer`（1 回 1.5 MiB まで）を保存します。
+- `ctx.files.meta(id)`・`ctx.files.list({ after?, limit? })`: メタ情報取得・ID 順一覧（最大 100 件/回）。
+- `ctx.files.read(id, { offset?, length? })`・`ctx.files.readText(id, { encoding?, offset?, length? })`: 1 回最大 1.5 MiB を読み出します（`encoding` は `utf-8` / `shift_jis` / `cp932` / `euc-jp` / `iso-2022-jp` 等）。ISO-2022-JP はファイル全体の一括読取のみ対応します。ほかの文字コードでも部分読取は文字境界に合わせてください。`readText` は `offset` または `length` を指定した場合に限り、変換エラーを検出すると停止します。大きな UTF-8 ファイルはループの前に `const decoder = new TextDecoder("utf-8")` を作り、`files.read` で得た各チャンクの `decoder.decode(chunk, { stream: true })` の結果を順に連結し、最後に `decoder.decode()` の結果も加えます。
+- `ctx.files.delete(id)`: 添付済みファイルを削除します。新規参照とダウンロード発行は即座に止まります（クラウドではファイル作成から 600 秒経過後に既存 Worker がバージョニング有効な S3 へ削除マーカーを追加し、DB 行削除と容量返却を非同期で行います。S3 の旧バージョンはバケットの保持期間中残り、発行済みの署名付き GET URL も最長 60 秒有効な場合があります）。
+- `ctx.files.listZip(id)`・`readZipEntry(id, path)`・`readZipEntryText(id, path, encoding?)`・`extractZip(id, { paths?, maxEntries? })`・`zip({ name, entries })`: ホスト側で ZIP を安全に展開・作成します（最大 500 件、展開合計 100 MiB、単体 25 MiB。暗号化・シンボリックリンク・`..` 等の不正パスは拒否）。HTML・SVG・JavaScript の拡張子制限は展開先の保存名に適用します。ZIP 内の項目を一覧表示、読み取り、作成するときは拡張子による制限はありません。
+- `ctx.util`: `decodeText` / `encodeText` / `gzip` / `gunzip`（連結 gzip 対応） / `sha256` / `hmacSha256` / `uuid` / `parseCsv`（1 回 1.5 MiB まで・出力サイズ上限あり）。
+- `ctx.properties`: `get(key)` / `getAll()` で管理画面に登録した環境設定値（公開設定値。秘密は入れない）を読み取れます。
+
+ブラウザからのダウンロード（`GET /api/files/{id}`）は引き続き `downloads.file` の認可が必要です。ローカルは `Content-Disposition: attachment`・`X-Content-Type-Options: nosniff`・`Cache-Control: no-store` を返し、クラウドは中間応答（303 リダイレクト）に `X-Content-Type-Options: nosniff`・`Cache-Control: no-store` を、最終の S3 署名付き GET 応答に `Content-Disposition: attachment`・`Cache-Control: no-store` を付与します（XML 系は `application/octet-stream` で配信。S3 署名付き GET の仕様上、最終 S3 応答には `X-Content-Type-Options` は付きません）。
 
 ## 定期実行からナレッジに書き出す
 
