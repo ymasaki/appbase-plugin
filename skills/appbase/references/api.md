@@ -5,7 +5,7 @@ AppBase のクラウドで、アプリを検査・ステージング・本番・
 
 - 基点: `<管理画面のURL>/_deploy/v1`（`<domain>` は会社ごと。管理画面と同じホスト）
 - 本文と応答は JSON（`Content-Type: application/json`）。本文は 64 KiB まで（成果物は S3 へ直接アップロードする）。
-- 認証: `Authorization: Bearer <token>`（`POST /token` を除く）。トークンはブラウザで承認した端末にだけ発行される。7 日で切れる。
+- 認証: `Authorization: Bearer <token>`（`POST /token` を除く）。トークンはブラウザで承認した端末にだけ発行される。90 日で切れる。
 - **ブラウザからは呼べない**: `Origin` ヘッダーのある要求は 403。CORS もない。
 - エラーは `{"error": {"code": "<code>", "message": "<日本語の説明>"}}`。
 
