@@ -9,6 +9,10 @@
 //   appbase.mjs pull <app> <dir> [--env prod|staging] [--version <n>] [--no-install]
 //                                              restore a published app's source workspace from the cloud
 //   appbase.mjs check <app_dir>
+//   appbase.mjs test <app_dir>                  run tests/*.js on this machine (no sign-in)
+//   appbase.mjs dev <app_dir> [--port <n>] [--reset]
+//                                              serve the app on this machine and rebuild on changes
+//                                              (--reset: start again without the local data)
 //   appbase.mjs verify-ui <app_dir> [--shots <dir>] [--json] [--role <id>]
 //                                              verify built UI in a headless browser with mock data
 //   appbase.mjs request <app_dir>               ask the tenant administrator to allow outside connections
@@ -34,6 +38,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
+import { dev, Fail, runTests } from './local.mjs';
 import { formatReport, verifyUi } from './verify-ui.mjs';
 
 const SKILL = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -66,7 +71,6 @@ const UPDATE_CHECK = join(CONFIG_DIR, 'update-check.json');
 const UPDATE_EVERY_MS = 24 * 60 * 60 * 1000;
 const UPDATE_TIMEOUT_MS = 1500;
 
-class Fail extends Error {}
 const say = (...lines) => console.log(lines.join('\n'));
 const sha256 = (data) => createHash('sha256').update(data).digest('hex');
 
@@ -128,7 +132,7 @@ function parse(argv) {
     const a = argv[i];
     if (!a.startsWith('--')) { args.push(a); continue; }
     const key = a.slice(2);
-    if (['confirm-production', 'confirm-tests-removed', 'no-install', 'no-build', 'no-typecheck', 'open', 'all', 'status', 'data', 'wait', 'json'].includes(key)) flags[key] = true;
+    if (['confirm-production', 'confirm-tests-removed', 'no-install', 'no-build', 'no-typecheck', 'open', 'all', 'status', 'data', 'wait', 'json', 'reset'].includes(key)) flags[key] = true;
     else if (i + 1 < argv.length) flags[key] = argv[++i];
     else throw new Fail(`--${key} に値がありません`);
   }
@@ -554,7 +558,7 @@ function create(dirArg, flags) {
     rmSync(tmp, { recursive: true, force: true });
     throw e;
   }
-  say(`作りました: ${dir}（アプリ ID: ${id}）`, '次: app.json・server/・ui/src/・docs/app.md を書き、appbase.mjs check で検査してください。');
+  say(`作りました: ${dir}（アプリ ID: ${id}）`, '次: app.json・server/・ui/src/・docs/app.md を書き、appbase.mjs test・dev で手元で確かめ、check で検査してください。');
 }
 
 function collectDocs(dir) {
@@ -1707,6 +1711,8 @@ async function main() {
     case 'new': return create(args[0], flags);
     case 'pull': return pull(args[0], args[1], flags);
     case 'check': return check(args[0], flags);
+    case 'test': process.exitCode = await runTests(args[0]); return;
+    case 'dev': process.exitCode = await dev(args[0], flags); return;
     case 'verify-ui': {
       const report = await verifyUi(args[0] || '.', {
         shots: flags.shots || null,
@@ -1728,7 +1734,7 @@ async function main() {
     case 'cancel':
       return production(command, args[0], flags);
     default:
-      say(readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 30).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
+      say(readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 33).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
       if (command && command !== 'help') process.exitCode = 2;
   }
 }

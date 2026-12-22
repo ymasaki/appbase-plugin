@@ -2,7 +2,7 @@
 
 Claude Code / Codex / Antigravity に「AppBase で〇〇のアプリを作って」と頼むと、AppBase のアプリ（TypeScript のサーバー関数と React の画面）を作り、
 AppBase のクラウドへステージング → 本番 → 戻すまで公開できるようにするプラグインです。
-手元に AppBase のエンジンや Mac アプリは要りません。公開は AppBase クラウドの公開 API（[API 仕様](skills/appbase/references/api.md)）を通ります。
+Mac アプリは要りません。公開は AppBase クラウドの公開 API（[API 仕様](skills/appbase/references/api.md)）を通ります。
 
 > このリポジトリに鍵・トークン・パスワードは含まれていません。ログインは、ブラウザで端末を承認したときに、
 > その端末にだけ発行されます（90 日間有効）。AI にトークンやパスワードを教える必要はありません。
@@ -74,7 +74,8 @@ agy plugin install https://github.com/ymasaki/appbase-plugin
 
 1. 「AppBase にログインして。管理画面は <管理画面のURL>/ です」と頼む → 表示されたアドレスをブラウザで開き、照合コードを確かめて「承認する」。
 2. 「AppBase で経費の申請と承認ができるアプリを作って。アプリ ID は expense_request」と頼む。
-3. 「ステージングに出して」→ 確かめて「本番に出して」。うまくいかなければ「一つ前に戻して」。
+3. 「手元で動かして」→ 表示されたアドレスをブラウザで開き、役割ごとの仮の利用者で試す（ログイン不要。Apple シリコンの Mac だけ。最初に手元用のエンジンを自動でダウンロードします）。
+4. 「ステージングに出して」→ 確かめて「本番に出して」。うまくいかなければ「一つ前に戻して」。
 
 AI が使うコマンドは `skills/appbase/scripts/appbase.mjs` です（`node appbase.mjs help` で一覧）。
 
@@ -96,6 +97,7 @@ agy plugin uninstall appbase                 # Antigravity
 | `skills/appbase/SKILL.md` | AI への手順（作る・検査・公開・戻す） |
 | `skills/appbase/references/` | API 仕様、初期セットアップ、アプリの書き方、アイコンの作り方、公開、困ったとき |
 | `skills/appbase/scripts/appbase.mjs` | 公開 API を呼ぶスクリプト（Node.js のみ、依存なし） |
+| `skills/appbase/scripts/local.mjs` | 手元でのテストと実行（`test`・`dev`）。エンジンの取得と照合 |
 | `skills/appbase/assets/` | アプリのひな形、`@appbase/sdk` のソース、サーバーと画面の開発手順（`server-README.md`・`server-reference/`） |
 | `.claude-plugin/`、`plugin.json`、`.agents/plugins/` | Claude Code と Codex のマニフェスト（Antigravity は `plugin.json` を読む） |
 | `assets/logo.svg` | プラグインのロゴ |
@@ -106,4 +108,5 @@ agy plugin uninstall appbase                 # Antigravity
 ## ライセンス
 
 [Apache License 2.0](LICENSE)。使用・改変・再配布ができます（条件は LICENSE のとおり）。
+手元で動かすためのエンジンはこのリポジトリのリリース（`engine-v<バージョン>`）で別に配り、専用の利用条件（同梱の `LICENSE.txt`）が適用されます。
 「AppBase」の名前とロゴの使用は含みません（LICENSE の 6）。サービスの利用には、別途サービスの条件が適用されます。

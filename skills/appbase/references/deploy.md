@@ -6,6 +6,7 @@
 
 ```sh
 (cd <作業フォルダ>/ui && npm run check)
+node <cli> test <作業フォルダ>     # 手元で動く環境だけ（local.md）
 node <cli> check <作業フォルダ>
 node <cli> verify-ui <作業フォルダ> --shots <確認用フォルダ>
 node <cli> stage <作業フォルダ> --notes "経費の申請と承認を追加"

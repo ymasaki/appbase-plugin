@@ -76,10 +76,12 @@ node "<skill>/scripts/appbase.mjs" pull <アプリID> <別の作業フォルダ>
 2. 画面向けは `actions`、管理画面のトリガー向けは `triggers`、定期実行は `schedules`、署名付き受信は `webhooks` として関数を公開する。同じ判断を複数の入口で使う場合は一つの普通の関数にまとめる。実行中の JS エンジンは QuickJS。Node.js 固有の機能や直接のネットワーク、ファイル操作は使わない。
 3. 関連する更新を `db.transaction` で一括確定する。外部への送信を一緒に予約する場合は `tx.deferFetch` を使う。即時の `fetch` はトランザクションの外で許可された接続先に限定する。詳細は作業フォルダの `reference/` を参照する。
 4. `tests/*.js` に実際の呼び出しを書く。画面には入力中、待機中、空、失敗した場合の表示を用意する。`docs/app.md` の概要を実際の業務に合わせ、テンプレートのコメントを外す。権限、設定、外部へ送る情報と相手、エラー時の確認方法を伝える。
-5. 次を実行し、型と画面、アプリのテスト結果を確認する。テストの省略やブラウザー未検出を合格としない。秘密や本物のデータをサンプルに入れない。
+5. 次を実行し、型と画面、アプリのテスト結果を確認する。`test` と `dev` は手元で本物のサーバー関数と DB を動かす（ログイン不要。Apple シリコンの Mac だけ。[手元でテストして動かす](references/local.md)）。テストの省略やブラウザー未検出を合格としない。秘密や本物のデータをサンプルに入れない。
 
 ```sh
 (cd <作業フォルダ>/ui && npm run check)
+node "<skill>/scripts/appbase.mjs" test <作業フォルダ>     # tests/*.js を手元で実行する
+node "<skill>/scripts/appbase.mjs" dev <作業フォルダ>      # 手元で動かして画面から試す（止めるまで続くので裏で動かす）
 node "<skill>/scripts/appbase.mjs" check <作業フォルダ>
 node "<skill>/scripts/appbase.mjs" verify-ui <作業フォルダ> --shots <確認用フォルダ>
 ```
