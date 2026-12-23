@@ -163,6 +163,15 @@ export interface ServerProperties {
 
 declare global {
   function fetch(url: string, options?: ImmediateFetchOptions): Promise<FetchResponse>;
+  /** Kept in the app's log: read it on the console's ログ page or with `appbase.mjs logs`. */
+  interface Console {
+    debug(...values: unknown[]): void;
+    log(...values: unknown[]): void;
+    info(...values: unknown[]): void;
+    warn(...values: unknown[]): void;
+    error(...values: unknown[]): void;
+  }
+  var console: Console;
 }
 
 export interface Notice {

@@ -51,6 +51,7 @@ function server() {
     const url = new URL(req.url, 'http://x');
     const send = (status, body) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(body === undefined ? '' : JSON.stringify(body)); };
     state.seen.push(`${req.method} ${url.pathname}`);
+    if (url.pathname.startsWith('/s3')) assert.equal(req.headers.authorization, undefined);
     if (url.pathname.startsWith('/s3-get/') && req.method === 'GET') {
       const key = url.pathname.slice(8);
       const buf = state.sources[key];
@@ -79,8 +80,28 @@ function server() {
         : send(428, { error: { code: 'pending', message: 'まだ承認されていません' } });
     }
     if (req.headers.authorization !== `Bearer ${TOKEN}`) return send(401, { error: { code: 'unauthorized', message: 'ログインが必要です' } });
+    const dataPath = path.match(/^\/data-api\/v1\/apps\/demo_app\/(staging|prod)\/(.*)$/);
+    if (dataPath?.[1] === 'prod' && !state.production) return send(403, { error: { code: 'forbidden', message: '本番のデータ操作は許可されていません' } });
+    if (dataPath && (dataPath[1] === 'prod' || state.tokenScope === 'staging_data_files')) {
+      const [kind, id, suffix] = dataPath[2].split('/');
+      if (kind === 'files') {
+        if (req.method === 'GET') return state.onFile(id ? { op: 'get', id } : { op: 'list', after: url.searchParams.get('after') }, send);
+        assert.equal(req.method, 'POST');
+        if (!id) return state.onFile({ op: 'start', file: body }, send);
+        assert.equal(suffix, 'complete');
+        assert.deepEqual(body, {});
+        return state.onFile({ op: 'complete', id }, send);
+      }
+    }
+    if (dataPath?.[2] === 'tables/expense/changes' && req.method === 'POST') {
+      if (dataPath[1] === 'staging' && state.tokenScope !== 'staging_data') return send(403, { error: { code: 'forbidden', message: 'この端末のトークンにはステージングのデータを変える権限（staging_data）がありません' } });
+      assert.ok(raw.length <= 64 * 1024 && body.changes.length <= 50);
+      if (state.onEdit && state.onEdit(body, send, res) !== false) return;
+      (state.edits ||= []).push({ path, body });
+      return send(200, { dry_run: body.dry_run, count: body.changes.length, ids: body.changes.map((c) => c.id), request_id: 'req-1' });
+    }
     if (path === '/token' && req.method === 'DELETE') return send(204);
-    if (path === '/me') return send(200, { user: 'ann', name: 'Ann', tenant: 'acme', service: 'https://www.example/', expires_at: '2099-01-01', ...(state.tokenScope ? { scope: state.tokenScope } : {}) });
+    if (path === '/me') return send(200, { user: 'ann', name: 'Ann', tenant: 'acme', service: 'https://www.example/', login_id: 'a1234567-1234', prod_app: state.production ? 'demo_app' : null, expires_at: '2099-01-01', ...(state.tokenScope ? { scope: state.tokenScope } : {}) });
     if (path === '/apps') {
       if (state.appPages) return send(200, state.appPages[url.searchParams.get('cursor') || '']);
       return send(200, { apps: [{ app: 'demo_app', owner: null, environments: {}, urls: {} }] });
@@ -199,6 +220,18 @@ function server() {
       }
       return send(400, { error: { code: 'invalid_request', message: 'bad after' } });
     }
+    const logsMatch = path.match(/^\/apps\/demo_app\/(staging|prod)\/logs$/);
+    if (logsMatch && req.method === 'GET') {
+      if (state.tokenScope !== 'deploy_data') return send(403, { error: { code: 'insufficient_scope', message: 'この端末のログインにはログの権限（scope=deploy_data）がありません' } });
+      const query = Object.fromEntries(url.searchParams);
+      (state.logQueries ||= []).push({ env: logsMatch[1], ...query });
+      const entry = (id, minute, extra) => ({ id, at: `2026-11-01T00:0${minute}:00Z`, entry: 'actions', function: 'approve', build: 'b1', ms: 12, lines: [], dropped: 0, ...extra });
+      const today = { used_bytes: state.logsMissing ? null : state.logsFull ? 100 : 1, limit_bytes: 100, app_used_bytes: state.logsAppFull ? 50 : 1, app_limit_bytes: 50 };
+      if (query.q === 'nothing') return send(200, { entries: [], next: null, today });
+      if (!query.after) return send(200, { entries: [entry('e3', 3, { error: { code: 'internal', message: '失敗しました' }, lines: [['warn', 'one\ntwo \u001b[31m']], dropped: 2 })], next: 'p2', today });
+      if (query.after === 'p2') return send(200, { entries: [], next: 'p3', today });
+      return send(200, { entries: [entry('e1', 1, { lines: [['info', 'first']] })], next: null, today });
+    }
     const resetMatch = path.match(/^\/apps\/demo_app\/(staging|prod)\/reset$/);
     if (resetMatch) {
       if (state.tokenScope !== 'deploy_data') return send(403, { error: { code: 'insufficient_scope', message: 'この端末のログインにはデータ操作の許可（scope=deploy_data）がありません' } });
@@ -226,6 +259,185 @@ function server() {
   });
   return new Promise((done) => srv.listen(0, '127.0.0.1', () => done({ srv, state, site: `http://127.0.0.1:${srv.address().port}` })));
 }
+
+test('files-staging requires explicit approval, verifies transfers and stops on uncertain completion', async () => {
+  const { srv, state, site } = await server();
+  const home = mkdtempSync(join(tmpdir(), 'appbase-files-'));
+  const env = { ...process.env, APPBASE_CONFIG_DIR: join(home, 'config'), APPBASE_ALLOW_HTTP: '1' };
+  const cli = (...args) => run(process.execPath, [script, ...args], { env, cwd: home });
+  const files = (...args) => cli('files-staging', 'demo_app', ...args);
+  const id = '1'.repeat(32);
+  const bytes = Buffer.from('{"sample":true}');
+  writeFileSync(join(home, 'sample.json'), bytes);
+  try {
+    await assert.rejects(cli('login-start', site, '--files'), /--staging-data/);
+    const approval = await cli('login-start', site, '--staging-data', '--files');
+    assert.match(approval.stdout, /scope=staging_data_files/);
+    assert.match(approval.stdout, /ステージング全体を初期化すると、添付ファイルを含むすべてのデータが削除されます/);
+    state.approved = true;
+    state.tokenScope = 'staging_data_files';
+    assert.match((await cli('login-wait')).stdout, /ファイル/);
+    await assert.rejects(files('list', '--env', 'prod'), /ステージング専用/);
+    await assert.rejects(files('add', '--file', 'sample.json', '--dry-run'), /ステージング専用/);
+    state.onFile = (body, send) => {
+      switch (body.op) {
+        case 'start':
+          state.uploads[id] = body.file;
+          return send(200, { id, upload: { method: 'PUT', url: `${site}/s3/${id}?secret=private`, headers: {
+            'content-type': body.file.type, 'content-length': String(body.file.size), 'if-none-match': '*',
+            'x-amz-checksum-sha256': Buffer.from(body.file.sha256, 'hex').toString('base64'),
+          } } });
+        case 'complete':
+          assert.equal(body.id, id);
+          state.sources[id] = state.objects[id];
+          return state.unknown ? send(500, { error: { message: 'やり直してください' } }) : send(200, { id });
+        case 'list': return send(200, { files: body.after ? [] : [{ id, ...state.uploads[id] }], next_after: body.after ? null : id });
+        case 'get': return send(200, { id, ...state.uploads[id], url: `${site}/s3-get/${id}?secret=private` });
+        default: assert.fail(body.op);
+      }
+    };
+    const added = await files('add', '--file', 'sample.json');
+    assert.ok(added.stdout.includes(id) && !added.stdout.includes('private'));
+    assert.deepEqual(state.objects[id], bytes);
+    assert.equal(JSON.parse((await files('list')).stdout).files[0].name, 'sample.json');
+    assert.equal(JSON.parse((await files('list', '--after', id)).stdout).files.length, 0);
+    const get = (out) => files('get', '--id', id, '--out', out);
+    assert.doesNotMatch((await get('copy')).stdout, /private/);
+    assert.deepEqual(readFileSync(join(home, 'copy')), bytes);
+    await assert.rejects(get('copy'), /EEXIST/);
+    const prod = (...args) => cli('files-prod', 'demo_app', ...args);
+    await assert.rejects(prod('list'), /本番のデータ操作は許可されていません/);
+    state.production = true;
+    assert.match((await prod('add', '--file', 'sample.json')).stdout, /本番に追加/);
+    assert.equal(JSON.parse((await prod('list')).stdout).files[0].id, id);
+    await prod('get', '--id', id, '--out', 'prod-copy');
+    assert.deepEqual(readFileSync(join(home, 'prod-copy')), bytes);
+    state.sources[id] = Buffer.alloc(bytes.length);
+    await assert.rejects(get('invalid'), /SHA-256/);
+    assert.ok(!existsSync(join(home, 'invalid')));
+    state.unknown = true;
+    await assert.rejects(files('add', '--file', 'sample.json'), (e) => {
+      assert.ok(e.stderr.includes(id) && e.stderr.includes(`list --site ${site}`));
+      assert.doesNotMatch(e.stderr, /やり直し|private/);
+      return true;
+    });
+  } finally {
+    srv.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('edit-staging changes staging rows alone and distinguishes refusals from unknown results', async () => {
+  const { srv, state, site } = await server();
+  const home = mkdtempSync(join(tmpdir(), 'appbase-plugin-'));
+  const env = { ...process.env, APPBASE_CONFIG_DIR: join(home, 'config'), APPBASE_ALLOW_HTTP: '1' };
+  const cli = (...args) => run(process.execPath, [script, ...args], { env, cwd: home });
+  const fails = (args, pattern) => assert.rejects(cli(...args), (e) => { assert.match(e.stderr, pattern); return true; });
+  const file = join(home, 'changes.json');
+  const edit = (changes, ...more) => {
+    writeFileSync(file, JSON.stringify(changes));
+    return ['edit-staging', 'demo_app', '--table', 'expense', '--file', file, ...more];
+  };
+  try {
+    await fails(['login-start', site, '--data', '--staging-data'], /同時に指定できません/);
+    const start = await cli('login-start', site, '--staging-data');
+    assert.ok(start.stdout.includes('&scope=staging_data'));
+    assert.match(start.stdout, /本番のデータは対象外/);
+    state.tokenScope = 'staging_data';
+    state.approved = true;
+    assert.match((await cli('login-wait')).stdout, /範囲: 公開＋ステージングのデータ操作/);
+    assert.match((await cli('whoami')).stdout, /範囲: 公開＋ステージングのデータ操作/);
+
+    const three = [
+      { op: 'create', data: { title: '架空の交通費' } },
+      { op: 'update', id: 'r1', revision: 2, data: { amount: 5 } },
+      { op: 'delete', id: 'r2' },
+    ];
+    assert.match((await cli(...edit(three, '--dry-run'))).stdout, /試し実行: 3 件とも受け付けられます。データは変わっていません/);
+    assert.equal(state.edits[0].body.dry_run, true);
+    assert.match((await cli(...edit({ changes: three }))).stdout, /3 件変更しました[\s\S]*リクエスト ID:\n {2}req-1/);
+    const sent = state.edits[1];
+    assert.equal(sent.path, '/data-api/v1/apps/demo_app/staging/tables/expense/changes');
+    assert.match(sent.body.changes[0].id, /^[0-9a-f-]{36}$/, 'a new row has its ID before it is sent');
+    assert.deepEqual(sent.body.changes.slice(1), three.slice(1));
+
+    // Refused here, before anything is sent.
+    const production = (...args) => ['edit-prod', ...edit(three, ...args).slice(1)];
+    await fails(production(), /本番のデータ操作は許可されていません/);
+    state.production = true;
+    assert.match((await cli('whoami')).stdout, /ログイン ID: a1234567、本番データ操作: demo_app/);
+    await fails(production('--env', 'staging'), /本番専用/);
+    assert.match((await cli(...production('--dry-run'))).stdout, /本番の試し実行/);
+    assert.equal(state.edits.at(-1).path, '/data-api/v1/apps/demo_app/prod/tables/expense/changes');
+    assert.match((await cli(...production())).stdout, /本番の expense/);
+    state.onEdit = (_, send) => send(500, { error: { message: 'やり直してください' } });
+    await fails(production(), /--env prod --site/);
+    state.onEdit = null;
+    const before = state.edits.length;
+    await fails(edit(three, '--env', 'prod'), /本番環境（prod）のデータは変更できません/);
+    await fails(edit([]), /1 件以上/);
+    await fails(edit([{ op: 'upsert', id: 'a' }]), /1件目: op は/);
+    await fails(edit([{ op: 'create', data: { memo: 'x'.repeat(70000) } }]), /1件目が大きすぎます/);
+    writeFileSync(file, '[{"op":"update","id":"a","data":{"n":9007199254740993}}]');
+    await fails(['edit-staging', 'demo_app', '--table', 'expense', '--file', file], /正確に扱えない数値/);
+    assert.equal(state.edits.length, before);
+
+    // A long file goes in several requests; a refusal says what stays and which change it was.
+    const many = Array.from({ length: 60 }, (_, i) => ({ op: 'delete', id: `d${i}` }));
+    await cli(...edit(many));
+    assert.deepEqual(state.edits.slice(before).map((e) => e.body.changes.length), [50, 10]);
+    const wide = Array.from({ length: 4 }, (_, i) => ({ op: 'create', id: `w${i}`, data: { memo: 'あ'.repeat(9000) } }));
+    await cli(...edit(wide));
+    assert.deepEqual(state.edits.slice(before + 2).map((e) => e.body.changes.length), [2, 2]);
+    state.onEdit = (body, send) => (body.changes[0].id === 'd50'
+      ? send(409, { error: { code: 'conflict', message: '3件目: 競合しました（どの行も変更していません）', details: { index: 2 } } })
+      : false);
+    await fails(edit(many), /ファイルの 53 件目です[\s\S]*1〜50件目は反映済み[\s\S]*51 件目から/);
+    state.onEdit = (_body, send) => send(503, { error: { code: 'unavailable', message: '混み合っています' } });
+    await fails(edit(three), /反映されたか分かりません[\s\S]*export demo_app --table expense/);
+
+    // An unknown result of a later request: what is kept, what is unknown, and no way to add twice.
+    env.APPBASE_SITE = 'https://other.invalid';
+    const added = Array.from({ length: 51 }, () => ({ op: 'create', data: {} }));
+    for (const unknown of [
+      (send) => send(409),
+      (_send, res) => { res.writeHead(409); res.end('{"error":'); },
+      (send) => send(409, { error: { code: 'unrecognized', message: 'やり直してください' } }),
+      (send) => send(500, { error: { code: 'internal', message: 'サーバーで失敗しました。少し待ってやり直してください' } }),
+      (_send, res) => res.destroy(),
+      (send) => send(409, { error: { code: 'commit_unknown', message: '更新結果を確認できませんでした' } }),
+      (_send, res) => { res.writeHead(200, { 'content-length': '900' }); res.write('{"ids"'); setTimeout(() => res.destroy(), 20); },
+      (send) => send(200, {}),
+      (send) => send(200, { dry_run: false, count: 1, ids: ['wrong'], request_id: 'req-2' }),
+    ]) {
+      let last;
+      state.onEdit = (body, send, res) => {
+        if (body.changes.length > 1) return false;
+        last = body.changes[0].id;
+        return unknown(send, res);
+      };
+      await assert.rejects(cli(...edit(added, '--site', site)), (e) => {
+        assert.match(e.stderr, /送り直さず[\s\S]*export demo_app --table expense/);
+        assert.ok(e.stderr.includes(`export demo_app --table expense --env staging --site ${site}`));
+        assert.match(e.stderr, /51〜51件目は反映されたか分かりません[\s\S]*1〜50件目は反映済み/);
+        assert.ok(e.stderr.includes(`create ${last}`));
+        assert.doesNotMatch(e.stderr, /件目から送ってください|やり直してください/);
+        return true;
+      });
+    }
+    delete env.APPBASE_SITE;
+    state.onEdit = null;
+    const sentBefore = state.edits.length;
+    await fails(edit({ dry_run: true, changes: three }), /--dry-run を付けます/);
+    assert.equal(state.edits.length, sentBefore);
+
+    state.tokenScope = 'deploy_data';
+    await fails(edit(three), /login .* --staging-data/);
+  } finally {
+    srv.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
 
 test('login, create, check, stage, production confirmation and an unknown result', async () => {
   const { srv, state, site } = await server();
@@ -708,6 +920,7 @@ test('cloud source builds: stage with appbase.json, and pull', async () => {
 
     // Data export and staging reset (#263): scope=deploy_data, local guards, paginated CSV/JSON, and async wait.
     await fails(['export', 'demo_app', '--table', 'expense'], /scope=deploy_data[\s\S]*login .* --data/);
+    await fails(['logs', 'demo_app'], /scope=deploy_data[\s\S]*login .* --data/);
     await fails(['reset-staging', 'demo_app'], /--confirm demo_app/);
     const seenBeforeWrongConfirm = state.seen.length;
     await fails(['reset-staging', 'demo_app', '--confirm', 'wrong'], /--confirm demo_app/);
@@ -723,6 +936,32 @@ test('cloud source builds: stage with appbase.json, and pull', async () => {
     const dataWait = await cli('login-wait');
     assert.match(dataWait.stdout, /範囲: 公開＋データ操作/);
     assert.match((await cli('whoami')).stdout, /範囲: 公開＋データ操作/);
+
+    // Logs (#438): every page is followed, an empty one too, and the latest comes last.
+    state.logQueries = [];
+    const shown = await cli('logs', 'demo_app', '--since', '2h', '--level', 'warn', '--grep', '交通費');
+    assert.match(shown.stdout, /^2026\/11\/1 9:01:00 actions\.approve 12ms（e1）\n  info  first\n2026\/11\/1 9:03:00 actions\.approve 12ms 失敗 internal: 失敗しました（e3）\n  warn  one\n        two \ufffd\[31m\n  （上限を超えた 2 行は残していません）\n$/);
+    assert.equal(shown.stderr, '今日のログ: demo_app（staging）約 0.0 / 0.0 MB、会社全体 0.0 / 0.0 MB\n');
+    assert.deepEqual(state.logQueries.map((q) => [q.env, q.after, q.level, q.q]), [['staging', undefined, 'warn', '交通費'], ['staging', 'p2', 'warn', '交通費'], ['staging', 'p3', 'warn', '交通費']]);
+    assert.equal(new Set(state.logQueries.map((q) => `${q.since} ${q.until}`)).size, 1, 'every page reads the same range');
+    state.logsMissing = true;
+    const unmeasured = await cli('logs', 'demo_app', '--limit', '1');
+    assert.match(unmeasured.stderr, /会社全体 未測定 \/ 0.0 MB/);
+    assert.doesNotMatch(unmeasured.stderr, /上限に達しています/);
+    state.logsMissing = false;
+    state.logsFull = true;
+    const one = await cli('logs', 'demo_app', '--env', 'prod', '--limit', '1', '--json');
+    assert.deepEqual(JSON.parse(one.stdout).map((e) => e.id), ['e3']);
+    assert.match(one.stderr, /新しいほうから 1 件[\s\S]*今日のログの上限に達しています/);
+    state.logsFull = false;
+    state.logsAppFull = true;
+    assert.match((await cli('logs', 'demo_app', '--env', 'prod', '--limit', '1')).stderr, /demo_app（prod）の今日のログの上限に達しています/);
+    state.logsAppFull = false;
+    const none = await cli('logs', 'demo_app', '--grep', 'nothing', '--out', join(home, 'logs.txt'));
+    assert.match(none.stdout, /0 件/);
+    assert.match(none.stderr, /この範囲のログはありません/);
+    await fails(['logs', 'demo_app', '--since', 'yesterday'], /--since は 30m/);
+    await fails(['logs', 'demo_app', '--limit', '0'], /--limit は 1/);
 
     const exportedJsonPath = join(home, 'out.json');
     const jsonOut = (await cli('export', 'demo_app', '--table', 'expense', '--env', 'staging', '--format', 'json', '--out', exportedJsonPath)).stdout;

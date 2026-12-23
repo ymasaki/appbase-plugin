@@ -13,7 +13,7 @@ AppBase のクラウドで、アプリを検査・ステージング・本番・
 |---|---|---|
 | 400 | `invalid_request` | 本文や引数の形が違う |
 | 401 | `unauthorized` | トークンがない・期限切れ・取り消し済み |
-| 403 | `forbidden` | そのアプリのアプリオーナーでない、会社のメンバーでない、ブラウザからの要求、またはデータ操作に必要な範囲（`scope=deploy_data`）がない |
+| 403 | `forbidden` | そのアプリのアプリオーナーでない、会社のメンバーでない、ブラウザからの要求、またはデータ操作に必要な範囲（`scope=deploy_data`・`scope=staging_data`・`scope=staging_data_files`）がない |
 | 404 | `not_found`・`source_not_available` | アプリ ID がこのクラウドに登録されていない・まだ公開されていない・指定バージョンにオンラインソースが保存されていない |
 | 409 | `publication_failed`・`upload_used`・`external_access_required` | 公開状態、アップロード、許可の不足を調べる |
 | 422 | `invalid`・`invalid_source`・`build_error` | 設定、ソース、ビルドの問題 |
@@ -28,13 +28,13 @@ AppBase のクラウドで、アプリを検査・ステージング・本番・
 ## ログイン（端末の承認）
 
 1. 端末で 32 バイトの乱数 `secret` を作り、16 進の小文字 64 文字にする。`code = sha256(secret)`（16 進の小文字 64 文字）。
-2. 利用者に `<管理画面のURL>/deploy-login?code=<code>`（データ操作を含める場合は `&scope=deploy_data`）を開いてもらう。画面には照合コード（`code` の先頭 8 文字を大文字にして `XXXX-XXXX`）と要求している範囲が出るので、端末にも同じものを表示して見比べてもらう。
+2. 利用者に `<管理画面のURL>/deploy-login?code=<code>`（データ操作を含める場合は `&scope=deploy_data`、ステージングのデータだけなら `&scope=staging_data`、ステージングのファイルも含める場合は `&scope=staging_data_files`）を開いてもらう。画面には照合コード（`code` の先頭 8 文字を大文字にして `XXXX-XXXX`）と要求している範囲が出るので、端末にも同じものを表示して見比べてもらう。
    利用者がログインして「承認する」を押すと、10 分間有効な承認ができる。**`secret` は端末の外に出さない。**
 3. 端末は 3 秒ごとに `POST /token` を呼ぶ。
 
 ```
 POST /token        {"secret": "<64 hex>"}
-→ 200 {"token": "...", "expires_at": "2026-11-12T00:00:00.000Z", "user": "...", "tenant": "...", "scope"?: "deploy_data"}
+→ 200 {"token": "...", "expires_at": "2026-11-12T00:00:00.000Z", "user": "...", "tenant": "...", "scope"?: "deploy_data" | "staging_data" | "staging_data_files"}
 → 428 {"error": {"code": "pending"}}       まだ承認されていない（待って再試行）
 → 410 {"error": {"code": "expired"}}       承認から 10 分を過ぎた（やり直す）
 ```
@@ -43,7 +43,7 @@ POST /token        {"secret": "<64 hex>"}
 
 ```
 DELETE /token      このトークンを取り消す（ログアウト）→ 204
-GET /me            → {"user", "name", "tenant", "service", "expires_at", "scope"?: "deploy_data"}
+GET /me            → {"user", "name", "tenant", "service", "login_id", "prod_app": string|null, "expires_at", "scope"?: "deploy_data" | "staging_data" | "staging_data_files"}
 ```
 
 ## アプリと状態
@@ -121,7 +121,7 @@ POST /apps/{app}/rollback   {"env": "staging" | "prod", "confirm_production": tr
 
 ## データの一括エクスポートとステージング初期化
 
-`scope=deploy_data` を付けて承認した端末トークン（`login --data`）だけが使え、通常の公開用トークンは 403 `forbidden` で拒否される。アプリオーナーだけ。
+`scope=deploy_data` を付けて承認した端末トークン（`login --data`）が使える。`scope=staging_data`（`login --staging-data`）と `staging_data_files` では `staging` の書き出しと初期化だけができ、`prod` の書き出しは 403。通常の公開用トークンは 403 `forbidden` で拒否される。例外として本番データ操作を許可した端末では、承認時の範囲にかかわらず対象アプリの `prod` の書き出しも可能。アプリオーナーだけ。
 
 ```
 
@@ -133,9 +133,39 @@ POST /apps/{app}/staging/reset   {"confirm": "<app>", "request_id": "<uuid>", "e
      → 200 GET と同じ形式（受け付け時 requested / 処理中・完了後の状態）
 ```
 
+```
+GET  /apps/{app}/{env}/logs?since=<時刻>&until=<時刻>&level=warn|error&q=<文字>&limit=100&after=<next>
+     → 200 {"entries": [{"id", "at", "entry", "function", "build", "ms", "error"?: {"code", "message"}, "lines": [["info", "…"]], "dropped"}], "next", "today"?: {"used_bytes", "limit_bytes", "app_used_bytes", "app_limit_bytes"}}
+```
+
+- `logs` は新しい順。`next` があれば `after` に渡して続きを読む（`entries` が空でも `next` があることがある）。時刻は RFC 3339、既定は直近1日、`limit` は 1〜1000。`today` は今日の量と上限で、会社全体と、このアプリのこの環境（`app_`。使用量は概算）。どちらかに達すると0時（日本時間）まで残らない。会社の当日の測定値がないときは `today.used_bytes` が `null`。ログが有効でないセルは 503 `logs_not_available`。
 - `export` は主キー順（`record_id ASC`）のキーセットページング。1 ページは最大 500 件かつ約 1.5 MiB（応答上限未満）に収める。
 - `/apps/{app}/{env}/reset` の `{env}` が `staging` 以外のとき（`prod` など）は、トークンの範囲によらず常に 403 `forbidden` で拒否される。
 - `confirm` は対象アプリ ID と一致しなければ拒否される。処理中は対象ステージング環境の書き込みを止め、完了後に権限を復元して `WriteBudget` 残高を精算する。データの一括インポート（CSV/JSON）は管理画面の「データ」タブで行う。
+
+## 行の変更
+
+管理画面のホストの `/data-api/v1/apps/{app}/{env}` が行の変更とファイル操作の共通の起点。アプリオーナー限定で、環境はパスに1度だけ指定する。
+
+- `staging` の行変更には `scope=staging_data` または `staging_data_files` が必要。
+- `prod` は本人が管理画面でそのログインとアプリに許可した場合のみ。既存の `GET /_deploy/v1/me` の `login_id` と `prod_app` で確認できる。許可があると同じアプリの本番の書き出しもできる。既存の `deploy_data` での書き出しは変わらない。
+
+```
+POST <管理画面のURL>/data-api/v1/apps/{app}/{env}/tables/{table}/changes
+     {"dry_run"?: true, "changes": [
+       {"op": "create", "id"?: "<行の ID>", "data": {...}},
+       {"op": "update", "id": "<行の ID>", "revision"?: <今のバージョン>, "data": {"変える項目": ...}},
+       {"op": "delete", "id": "<行の ID>", "revision"?: <今のバージョン>}]}
+     → 200 {"dry_run", "count", "ids": [変更した行の ID（要求の順）], "request_id": "<管理画面で戻すときの ID>"}
+```
+
+- 1 要求は 50 件・64 KiB まで。全部が成功するか、どれも変わらないか。拒否された変更は `error.details.index`（0 始まり）でわかる。
+- `update` は渡した項目だけを上書きする。`revision` を付けると、その後に変わった行は 409 で断る。
+- 管理画面から戻せなくなる変更は断る。今の値が検索の定義（`indexes`）に合わない行は 409 `not_restorable`（アプリの画面か関数で直す）、復元時の差分の見積もりが合計 2 MiB を超える要求は 400（同じ行の修正をまとめるか、件数を分ける）。
+- `dry_run` は同じ検査をして、何も残さない。
+- 結果が不明なとき（通信の失敗、壊れた応答、5xx、拒否を判別できない 409、`commit_unknown`）は送り直さず、案内された `export` コマンドで ID を照合する。編集先と同じサイトを確認するため、`--site` は省かない。`create` の `id` を省くと、コマンドを実行するたびに別の ID が付く。
+- `edit-staging` と `edit-prod` のファイルは `changes` の配列。50 件を超えると分けて送り、途中で断られたら反映済みの範囲を表示する。
+- 409 `staging_not_active` は、ステージングが未公開か、公開・初期化の途中。本番の未公開・切り替え中は 409 `production_not_active`。
 
 ## 止まった公開
 
@@ -157,3 +187,14 @@ POST /operations/{id}/cancel   {"confirm_production": <その操作が本番な�
 - トークン・`secret` を画面・ログ・会話・ファイル（資格情報の保存先以外）に出す。
 - 504 や通信の失敗のあとに、状態を見ずに `stage`・`promote`・`rollback` を繰り返す。
 - 利用者に確かめずに `confirm_production: true` を送る。
+
+## ファイル
+
+`/data-api/v1/apps/{app}/{env}` からの相対パス。ステージングには `staging_data_files`、本番には上記の個別の許可が必要。アプリの `downloads.file` を通さず保存済みファイルを扱う。署名付き URL は秘密として扱い、転送には端末のトークンを付けない。許可を解除しても発行済みの URL は期限まで有効。
+
+| 操作と JSON 本文 | 成功時の応答 |
+|---|---|
+| `GET /files?after={id}` | `files` は ID 順に最大 100 件。最初は after を省略。続きがあれば `next_after`、最後は null |
+| `GET /files/{id}` | 一覧と同じ情報（id, name, type, size, sha256, created_at）と GET 用の `url`（60 秒） |
+| `POST /files` に `{"name","type","size","sha256"}` | 新しい `id` と `upload`（method, url, headers）。5 分以内に指定のヘッダーで PUT。1 バイトから 25 MiB まで |
+| `POST /files/{id}/complete` に `{}` | 同じ端末で転送した内容の検証後に保存し、`id` を返す。結果が不明なら再追加せず一覧で ID を確認する |

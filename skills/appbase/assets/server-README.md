@@ -47,7 +47,7 @@ const saved = await client.call<{ revision: number }>("saveMemo", { text: "明�
 ### 手順と詳しい仕様
 
 1. 作業の目的と権限を確認し、必要な処理とテストを一緒に変更します。
-2. `cd ui && npm run check` で型とビルドを確認します。アプリのテストは、開発用プラグインの `appbase.mjs test`（手元で実行。画面から試すなら `appbase.mjs dev`）で実行し、公開の前に `appbase.mjs check` も通します。リポジトリのエンジンを使うときは `appbase test` です。
+2. `cd ui && npm run check` で型とビルドを確認します。アプリのテストは、開発用プラグインの `appbase.mjs test`（手元で実行）で実行し、公開の前に `appbase.mjs check` も通します。画面を試す場所はステージングが標準で、`appbase.mjs dev` で手元で動かすこともできます。リポジトリのエンジンを使うときは `appbase test` です。
 3. テスト結果と画面を確認してから、指定された環境にだけ公開します。接続先の許可、秘密の登録、実行者の選択は管理画面で行います。
 
 [実行とDB](reference/server.md)・[DBの設計と上限](reference/database.md)・[実行環境の約束とアプリが守ること](reference/safety.md)・[画面とテスト](reference/sdk.md)・[外部接続](reference/connections.md)・[Webhook](reference/webhooks.md)

@@ -2,8 +2,8 @@
 // AppBase skill: create an app from the template and publish it to an AppBase cloud through
 // the developer deploy API (references/api.md). Node.js 20+ only, no packages.
 //
-//   appbase.mjs login <管理画面のURL> [--data]   approve this terminal in the browser (start + wait)
-//   appbase.mjs login-start <管理画面のURL> [--data] / login-wait
+//   appbase.mjs login <管理画面のURL> [--staging-data [--files] | --data]   approve this terminal in the browser (start + wait)
+//   appbase.mjs login-start <管理画面のURL> [--staging-data [--files] | --data] / login-wait
 //   appbase.mjs logout | whoami | apps [--prefix <id>] [--after <cursor>] [--all] | status <app>
 //   appbase.mjs new <dir> --id <app_id> --name <表示名> [--no-install]
 //   appbase.mjs pull <app> <dir> [--env prod|staging] [--version <n>] [--no-install]
@@ -19,9 +19,18 @@
 //   appbase.mjs expose <app> --file <request.json> [--env staging|prod] | expose <app> --status
 //                                              request what an environment lets members read from outside
 //   appbase.mjs export <app> --table <table> [--env staging|prod] [--format json|csv] [--out <file>]
-//                                              export all records of a table (requires login --data)
+//                                              export all records of a table (requires login --data, or --staging-data for staging)
+//   appbase.mjs files-prod <app> list | add --file <path> | get --id <id> --out <path>
+//   appbase.mjs edit-prod <app> --table <table> --file <changes.json> [--dry-run]
+//   appbase.mjs files-staging <app> list [--after <id>] | add --file <path> [--type <MIME>] | get --id <id> --out <path>
+//                                              list, upload or download staging files (requires login --staging-data --files)
+//   appbase.mjs edit-staging <app> --table <table> --file <changes.json> [--dry-run]
+//                                              add, change and delete staging rows (requires login --staging-data)
+//   appbase.mjs logs <app> [--env staging|prod] [--since 1h] [--until <time>] [--level warn|error]
+//               [--grep <text>] [--limit <n>] [--json] [--out <file>]
+//                                              what the app's server functions logged (requires login --data)
 //   appbase.mjs reset-staging <app> --confirm <app> [--wait] [--timeout <sec>]
-//                                              reset staging data only (requires login --data; prod always refused)
+//                                              reset staging data only (requires login --staging-data or --data; prod always refused)
 //   appbase.mjs stage <app_dir> [--notes <text>] [--no-typecheck] [--no-build]
 //   appbase.mjs promote <app> --confirm-production [--expected-generation <uuid>] [--confirm-tests-removed]
 //   appbase.mjs rerun-tests <app> [--source <source_id>]   run staging's tests again with the current engine
@@ -35,7 +44,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, extname, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import { dev, Fail, runTests } from './local.mjs';
@@ -132,7 +141,7 @@ function parse(argv) {
     const a = argv[i];
     if (!a.startsWith('--')) { args.push(a); continue; }
     const key = a.slice(2);
-    if (['confirm-production', 'confirm-tests-removed', 'no-install', 'no-build', 'no-typecheck', 'open', 'all', 'status', 'data', 'wait', 'json', 'reset'].includes(key)) flags[key] = true;
+    if (['confirm-production', 'confirm-tests-removed', 'no-install', 'no-build', 'no-typecheck', 'open', 'all', 'status', 'data', 'staging-data', 'files', 'dry-run', 'wait', 'json', 'reset'].includes(key)) flags[key] = true;
     else if (i + 1 < argv.length) flags[key] = argv[++i];
     else throw new Fail(`--${key} に値がありません`);
   }
@@ -171,7 +180,7 @@ function tokenFor(site) {
 }
 
 // ---- HTTP --------------------------------------------------------------------------------
-async function call(site, method, path, body, { token, allow = [] } = {}) {
+async function call(site, method, path, body, { token, allow = [], api = API } = {}) {
   const headers = { accept: 'application/json' };
   if (token) headers.authorization = `Bearer ${token}`;
   let payload;
@@ -181,11 +190,16 @@ async function call(site, method, path, body, { token, allow = [] } = {}) {
   }
   let response;
   try {
-    response = await fetch(`${site}${API}${path}`, { method, headers, body: payload, redirect: 'error' });
+    response = await fetch(`${site}${api}${path}`, { method, headers, body: payload, redirect: 'error' });
   } catch (e) {
     throw new Fail(`${site} に接続できませんでした（${e.cause?.code || e.message}）`);
   }
-  const text = await response.text();
+  let text;
+  try {
+    text = await response.text();
+  } catch (e) {
+    throw new Fail(`${site} の応答を最後まで受け取れませんでした（${e.cause?.code || e.message}）`);
+  }
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch { data = null; }
   if (response.ok || allow.includes(response.status)) return { status: response.status, data, text };
@@ -205,16 +219,22 @@ async function call(site, method, path, body, { token, allow = [] } = {}) {
 }
 
 // ---- login -------------------------------------------------------------------------------
+/** What a login may do besides publishing, by the scope the person approved. */
+const SCOPES = {
+  deploy_data: { label: '公開＋データ操作', note: '注意: --data を指定したため、承認するとデータの一括エクスポートとステージング初期化も許可されます。' },
+  staging_data_files: { label: '公開＋ステージングの行・ファイル操作', note: 'この端末は 90 日間、本番を含む公開ができます。所有する各アプリのステージングでは、行の読み書き・削除とファイルの一覧・追加・取得ができます。アプリ内の閲覧制限にかかわらず、保存済みの全ファイルを取得できます。本番のデータは直接は読み書きできません。この端末でステージング全体を初期化すると、添付ファイルを含むすべてのデータが削除されます。' },
+  staging_data: { label: '公開＋ステージングのデータ操作', note: '注意: --staging-data を指定したため、承認するとステージングのデータの読み出し・追加・修正・削除・初期化も許可されます（本番のデータは対象外です）。' },
+};
 function loginStart(siteArg, flags = {}) {
   const site = siteOrigin(siteArg);
   const secret = randomBytes(32).toString('hex');
   const code = sha256(secret);
-  const scope = flags.data ? 'deploy_data' : null;
+  if (flags.data && flags['staging-data']) throw new Fail('--data と --staging-data は同時に指定できません。ステージングのデータを変えるなら --staging-data だけを付けてください');
+  if (flags.files && !flags['staging-data']) throw new Fail('--files には --staging-data も必要です');
+  const scope = flags.files ? 'staging_data_files' : flags['staging-data'] ? 'staging_data' : flags.data ? 'deploy_data' : null;
   writePrivate(PENDING, { site, secret, ...(scope ? { scope } : {}), created_at: new Date().toISOString() });
   const url = scope ? `${site}/deploy-login?code=${code}&scope=${scope}` : `${site}/deploy-login?code=${code}`;
-  const extra = scope === 'deploy_data'
-    ? ['注意: --data を指定したため、承認するとデータの一括エクスポートとステージング初期化も許可されます。']
-    : [];
+  const extra = scope ? [SCOPES[scope].note] : [];
   say(
     'ブラウザで次のアドレスを開き、AppBase にログインして「承認する」を押してください（10 分以内）:',
     `  ${url}`,
@@ -243,7 +263,7 @@ async function loginWait({ timeoutSeconds = 600 } = {}) {
       creds.default = pending.site;
       writePrivate(CREDENTIALS, creds);
       rmSync(PENDING, { force: true });
-      const scopeText = scope === 'deploy_data' ? '（範囲: 公開＋データ操作）' : '';
+      const scopeText = SCOPES[scope] ? `（範囲: ${SCOPES[scope].label}）` : '';
       say(`ログインしました: ${data.user}（${data.tenant}）${scopeText}。${data.expires_at.slice(0, 10)} まで有効です。`);
       return;
     }
@@ -558,7 +578,7 @@ function create(dirArg, flags) {
     rmSync(tmp, { recursive: true, force: true });
     throw e;
   }
-  say(`作りました: ${dir}（アプリ ID: ${id}）`, '次: app.json・server/・ui/src/・docs/app.md を書き、appbase.mjs test・dev で手元で確かめ、check で検査してください。');
+  say(`作りました: ${dir}（アプリ ID: ${id}）`, '次: app.json・server/・ui/src/・docs/app.md を書き、appbase.mjs test と check で検査してから、stage でステージングに出して試してください。');
 }
 
 function collectDocs(dir) {
@@ -1459,9 +1479,9 @@ function formatRecordsCsv(records) {
   return '\uFEFF' + lines.join('\r\n') + '\r\n';
 }
 
-function withDataScopeHint(site, e) {
+function withDataScopeHint(site, e, flag = '--data') {
   if (e?.status === 403 && (e?.code === 'insufficient_scope' || /データ|deploy_data|権限/.test(e.message || ''))) {
-    const err = new Fail(`${e.message}\nデータ操作の権限を付けて appbase.mjs login ${site} --data でログインし直してください`);
+    const err = new Fail(`${e.message}\nデータ操作の権限を付けて appbase.mjs login ${site} ${flag} でログインし直してください`);
     err.status = e.status;
     err.code = e.code;
     return err;
@@ -1596,6 +1616,248 @@ async function exportData(app, flags) {
   throw new Fail('エクスポートのページ数が上限を超えました');
 }
 
+const MAX_LOG_ENTRIES = 10000;
+// `30m`, `6h` or `7d` before now, or a time of its own.
+function logTime(value, name) {
+  const ago = /^([1-9]\d{0,4})([mhd])$/.exec(value);
+  const at = ago ? Date.now() - Number(ago[1]) * { m: 60_000, h: 3_600_000, d: 86_400_000 }[ago[2]] : Date.parse(value);
+  if (!Number.isFinite(at)) throw new Fail(`--${name} は 30m・6h・7d か、2026-01-31T09:00:00+09:00 の形で指定してください`);
+  return new Date(at).toISOString();
+}
+
+// What an app's code logged may hold what its users typed: no control character reaches the terminal.
+const plain = (text) => String(text ?? '').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '\ufffd');
+
+// The same form as the local engine's (engine/crates/runtime/src/app_logs.rs `text`), after its time.
+function logText(e) {
+  const at = new Date(e.at).toLocaleString('ja-JP', { timeZone: 'Asia/Tokyo', hour12: false });
+  const lines = [`${at} ${e.entry}.${e.function} ${e.ms}ms${e.error ? ` 失敗 ${e.error.code}: ${e.error.message}` : ''}（${e.id}）`];
+  for (const [level, line] of e.lines ?? []) lines.push(`  ${level.padEnd(5)} ${line.replaceAll('\n', '\n        ')}`);
+  if (e.dropped) lines.push(`  （上限を超えた ${e.dropped} 行は残していません）`);
+  return plain(lines.join('\n'));
+}
+
+async function logs(app, flags) {
+  if (!app || !/^[a-z][a-z0-9_]{0,62}$/.test(app)) {
+    throw new Fail('使い方: appbase.mjs logs <アプリID> [--env staging|prod] [--since 1h] [--until <時刻>] [--level warn|error] [--grep <文字>] [--limit <件数>] [--json] [--out <パス>]');
+  }
+  const env = flags.env || 'staging';
+  if (!['staging', 'prod'].includes(env)) throw new Fail('--env は staging か prod を指定してください');
+  if (flags.level && !['warn', 'error'].includes(flags.level)) throw new Fail('--level は warn か error を指定してください');
+  const limit = Number(flags.limit ?? 100);
+  if (!Number.isInteger(limit) || limit < 1 || limit > MAX_LOG_ENTRIES) throw new Fail(`--limit は 1〜${MAX_LOG_ENTRIES} で指定してください`);
+  // Both ends are fixed, so that every page looks at the same range.
+  const until = flags.until ? logTime(flags.until, 'until') : new Date(Date.now() + 60_000).toISOString();
+  const since = logTime(flags.since || '24h', 'since');
+
+  const site = currentSite(flags);
+  const token = tokenFor(site);
+  const entries = [];
+  let after = null;
+  let today;
+  do {
+    const query = new URLSearchParams({ since, until, limit: String(Math.min(limit - entries.length, 1000)) });
+    if (flags.level) query.set('level', flags.level);
+    if (flags.grep) query.set('q', flags.grep);
+    if (after) query.set('after', after);
+    let data;
+    try {
+      ({ data } = await call(site, 'GET', `/apps/${app}/${env}/logs?${query}`, undefined, { token }));
+    } catch (e) {
+      throw withDataScopeHint(site, e);
+    }
+    if (!Array.isArray(data?.entries) || (data.next && data.next === after)) throw new Fail('ログの応答の形式が正しくありません');
+    entries.push(...data.entries);
+    today ??= data.today;
+    after = data.next ?? null;
+  } while (after && entries.length < limit);
+  const more = Boolean(after) || entries.length > limit;
+  entries.length = Math.min(entries.length, limit);
+  // Read newest first; shown so that the latest is the last on the terminal.
+  entries.reverse();
+
+  const output = flags.json ? JSON.stringify(entries, null, 2) + '\n' : entries.map((e) => logText(e) + '\n').join('');
+  if (flags.out) {
+    writeFileSync(flags.out, output, 'utf8');
+    say(`書き出しました: ${flags.out}（${entries.length} 件）`);
+  } else {
+    process.stdout.write(output);
+  }
+  // Apart from the entries, so that `--json` can be piped.
+  if (!entries.length) console.error('この範囲のログはありません。console を使った呼び出しと、失敗した呼び出しだけが残ります');
+  if (more) console.error(`新しいほうから ${entries.length} 件です。続きは --limit を増やすか、--until で古い範囲を指定してください`);
+  if (today) {
+    const mb = (n) => (n / 1048576).toFixed(1);
+    console.error(`今日のログ: ${app}（${env}）約 ${mb(today.app_used_bytes)} / ${mb(today.app_limit_bytes)} MB、会社全体 ${today.used_bytes == null ? '未測定' : mb(today.used_bytes)} / ${mb(today.limit_bytes)} MB`);
+  }
+  if (today?.used_bytes != null && today.used_bytes >= today.limit_bytes) console.error('会社全体の今日のログの上限に達しています。日本時間の 0 時まで、新しいログは残りません');
+  else if (today && today.app_used_bytes >= today.app_limit_bytes) console.error(`${app}（${env}）の今日のログの上限に達しています。日本時間の 0 時まで、新しいログは残りません`);
+}
+
+const DATA_API = '/data-api/v1';
+const envName = (env) => env === 'prod' ? '本番' : 'ステージング';
+const MAX_EDIT_CHANGES = 50; // the engine takes at most this many in one request
+/** The file's changes, each new row with an ID of its own: sending the same request again then
+ * finds the row already there instead of adding it twice. */
+function readChanges(file) {
+  let text;
+  try { text = readFileSync(file, 'utf8'); } catch { throw new Fail(`${file} を読めません`); }
+  let value;
+  try { value = JSON.parse(text); } catch (e) { throw new Fail(`${file} が JSON として正しくありません（${e.message}）`); }
+  const changes = Array.isArray(value) ? value : value?.changes;
+  if (!Array.isArray(value) && Object.keys(value ?? {}).some((key) => key !== 'changes')) {
+    throw new Fail(`${file} には changes だけを書いてください。試し実行はコマンドに --dry-run を付けます`);
+  }
+  if (!Array.isArray(changes) || !changes.length) throw new Fail(`${file} には変更の配列（1 件以上）を書いてください`);
+  const unsafe = findUnsafeJsonNumber(text);
+  if (unsafe) throw new Fail(`${file} に JavaScript で正確に扱えない数値（${unsafe.token}）があります`);
+  return changes.map((change, i) => {
+    if (!change || typeof change !== 'object' || !['create', 'update', 'delete'].includes(change.op)) {
+      throw new Fail(`${i + 1}件目: op は create・update・delete のどれかを指定してください`);
+    }
+    return change.op === 'create' && change.id == null ? { ...change, id: randomUUID() } : change;
+  });
+}
+/** Consecutive requests within the engine's count and the cloud's body size. */
+function editRequests(changes) {
+  const requests = [];
+  let size = 0;
+  for (const [i, change] of changes.entries()) {
+    const bytes = Buffer.byteLength(JSON.stringify(change)) + 1;
+    if (bytes > MAX_JSON - 100) throw new Fail(`${i + 1}件目が大きすぎます（1 件は約 ${Math.floor(MAX_JSON / 1024)}KiB まで）`);
+    const last = requests.at(-1);
+    if (!last || last.changes.length >= MAX_EDIT_CHANGES || size + bytes > MAX_JSON - 100) {
+      requests.push({ start: i, changes: [change] });
+      size = bytes;
+    } else {
+      last.changes.push(change);
+      size += bytes;
+    }
+  }
+  return requests;
+}
+
+// The signed URL is a short-lived credential. Neither print it nor forward the login to storage.
+async function transferFile(url, options) {
+  try {
+    siteOrigin(url);
+    const response = await fetch(url, { ...options, redirect: 'error' });
+    if (!response.ok) throw new Error();
+    return Buffer.from(await response.arrayBuffer());
+  } catch {
+    throw new Fail('ファイルを転送できませんでした。保存先と通信状態を確認してください');
+  }
+}
+
+async function terminalFiles(env, [app, op, ...rest], flags) {
+  const options = { list: ['after'], get: ['id', 'out'], add: ['file', 'type'] };
+  const validId = (id) => typeof id === 'string' && /^[a-f0-9]{32}$/.test(id);
+  if (!app || !/^[a-z][a-z0-9_]{0,62}$/.test(app) || rest.length || !Object.hasOwn(options, op)
+    || Object.keys(flags).some((key) => key !== 'site' && !options[op].includes(key))
+    || (op === 'get' && (!validId(flags.id) || !flags.out)) || (op === 'add' && !flags.file)
+    || (op === 'list' && flags.after !== undefined && !validId(flags.after))) {
+    throw new Fail(`${envName(env)}専用です。files-${env} <アプリID> の後に list [--after ID]、add --file パス [--type MIME]、get --id ID --out 保存先 のいずれかを指定してください`);
+  }
+  const site = currentSite(flags);
+  const token = tokenFor(site);
+  const request = async (method, suffix, body) => {
+    const { data } = await call(site, method, `/apps/${app}/${env}/files${suffix}`, body, { token, api: DATA_API });
+    return data;
+  };
+  if (op === 'list') {
+    const page = await request('GET', flags.after ? `?after=${flags.after}` : '');
+    if (!Array.isArray(page?.files) || !(page.next_after === null || validId(page.next_after))) throw new Fail('一覧を確認できませんでした');
+    say(JSON.stringify(page, null, 2));
+    return;
+  }
+  if (op === 'get') {
+    const meta = await request('GET', `/${flags.id}`);
+    if (meta?.id !== flags.id || !meta.url) throw new Fail('取得するファイルを確認できませんでした');
+    const bytes = await transferFile(meta.url, { method: 'GET' });
+    if (bytes.length !== meta.size || sha256(bytes) !== meta.sha256) throw new Fail('サイズか SHA-256 が一致しないため保存していません');
+    writeFileSync(flags.out, bytes, { flag: 'wx', mode: 0o600 });
+    say(`保存しました ${flags.out}（${meta.id}）`);
+    return;
+  }
+  const info = statSync(flags.file);
+  if (!info.isFile() || !info.size || info.size > 25 * 1024 * 1024) throw new Fail('1 バイトから 25 MiB までのファイルを指定してください');
+  const types = {
+    '.pdf': 'application/pdf', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp',
+    '.txt': 'text/plain', '.csv': 'text/csv', '.json': 'application/json', '.xml': 'application/xml', '.zip': 'application/zip',
+    '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  };
+  const bytes = readFileSync(flags.file);
+  const type = flags.type || types[extname(flags.file).toLowerCase()] || 'application/octet-stream';
+  const file = { name: basename(flags.file), type, size: bytes.length, sha256: sha256(bytes) };
+  const start = await request('POST', '', file);
+  if (!validId(start?.id) || start.upload?.method !== 'PUT' || !start.upload.url) throw new Fail('ファイルの追加先を確認できませんでした');
+  const { id, upload } = start;
+  await transferFile(upload.url, { method: 'PUT', headers: upload.headers, body: bytes });
+  try {
+    const done = await request('POST', `/${id}/complete`, {});
+    if (done?.id !== id) throw new Fail('応答の形式が正しくありません');
+  } catch (e) {
+    if (confirmedRefusal(e)) throw e;
+    throw new Fail(`追加結果が不明です。送り直さず、appbase.mjs files-${env} ${app} list --site ${site} で ID ${id} を確認してください。次のページは --after に next_after を指定してください`);
+  }
+  say(`${envName(env)}に追加しました ${app}（ファイル ID ${id}）`);
+}
+
+function confirmedRefusal(e) {
+  // A 409 can also mean commit_unknown. Only a known refusal is safe to resume from.
+  return e.status >= 400 && e.status < 500 && e.code !== 'commit_unknown'
+    && (e.status !== 409 || ['conflict', 'not_restorable', 'staging_not_active', 'production_not_active', 'app_deleted', 'aborted'].includes(e.code));
+}
+
+async function editRows(env, [app, ...rest], flags) {
+  if (!app || !/^[a-z][a-z0-9_]{0,62}$/.test(app) || !flags.file || rest.length
+    || Object.keys(flags).some((key) => !['env', 'table', 'file', 'dry-run', 'site'].includes(key))) {
+    throw new Fail(`使い方: appbase.mjs edit-${env} <アプリID> --table <テーブルID> --file <変更.json> [--dry-run]`);
+  }
+  if (flags.env !== undefined && flags.env !== env) throw new Fail(env === 'prod' ? 'edit-prod は本番専用です' : 'edit-staging では本番環境（prod）のデータは変更できません');
+  const table = flags.table;
+  if (!table || !/^[a-z][a-zA-Z0-9_]{0,63}$/.test(table)) throw new Fail('テーブル ID（--table <テーブルID>）を指定してください');
+  const requests = editRequests(readChanges(flags.file));
+  const site = currentSite(flags);
+  const token = tokenFor(site);
+  const dryRun = Boolean(flags['dry-run']);
+  const ids = [];
+  const requestIds = [];
+  for (const { start, changes } of requests) {
+    let data;
+    try {
+      ({ data } = await call(site, 'POST', `/apps/${app}/${env}/tables/${table}/changes`, { changes, dry_run: dryRun }, { token, api: DATA_API }));
+      if (data?.dry_run !== dryRun || data.count !== changes.length || !Array.isArray(data.ids)
+        || data.ids.length !== changes.length || data.ids.some((id, i) => typeof id !== 'string' || id !== changes[i].id)
+        || typeof data.request_id !== 'string') {
+        throw new Fail('応答の形式が正しくありません');
+      }
+    } catch (e) {
+      const kept = dryRun || !start ? '' : `\n1〜${start}件目は反映済みです。`;
+      if (!dryRun && !confirmedRefusal(e)) {
+        const range = `${start + 1}〜${start + changes.length}件目`;
+        const sent = changes.map((c) => `  ${c.op} ${c.id}`).join('\n');
+        throw new Fail(`${range}は反映されたか分かりません。このファイルは送り直さず、次の ID が appbase.mjs export ${app} --table ${table} --env ${env} --site ${site} にどう出るかで確かめてください:\n${sent}${kept}`);
+      }
+      const index = e.details?.index;
+      const where = Number.isInteger(index) && start ? `\nファイルの ${start + index + 1} 件目です` : '';
+      const resume = kept ? `続きは ${start + 1} 件目から送ってください（同じファイルをそのまま送り直さないでください）` : '';
+      const err = env === 'prod' ? e : withDataScopeHint(site, e, '--staging-data');
+      throw new Fail(`${err.message}${where}${kept}${resume}`);
+    }
+    ids.push(...data.ids);
+    if (data.request_id) requestIds.push(data.request_id);
+  }
+  if (dryRun) {
+    say(`${envName(env)}の試し実行: ${ids.length} 件とも受け付けられます。データは変わっていません。`);
+    if (requests.length > 1) say(`${requests.length} 回に分けて送るため、試し実行では前の回の変更を踏まえた確認はしていません。`);
+    return;
+  }
+  say(`${envName(env)}の ${table} を ${ids.length} 件変更しました: ${app}`, ...ids.map((id) => `  ${id}`));
+  if (requestIds.length) say('管理画面の「一括で戻す」で使うリクエスト ID:', ...requestIds.map((id) => `  ${id}`));
+}
+
 const RESET_ACTIVE_STATES = new Set(['requested', 'stopping', 'purging', 'restoring']);
 function printResetDeleted(data) {
   const d = data?.deleted;
@@ -1689,8 +1951,9 @@ async function main() {
     case 'whoami': {
       const site = currentSite(flags);
       const { data } = await call(site, 'GET', '/me', undefined, { token: tokenFor(site) });
-      const scopeLabel = data.scope === 'deploy_data' ? '公開＋データ操作' : '公開のみ';
-      return say(`${data.name ?? data.user}（${data.user}）、会社: ${data.tenant}、サービス: ${data.service}、範囲: ${scopeLabel}、ログインの期限: ${data.expires_at}`);
+      const scopeLabel = SCOPES[data.scope]?.label ?? '公開のみ';
+      const access = data.login_id ? `、ログイン ID: ${data.login_id.slice(0, 8)}、本番データ操作: ${data.prod_app ?? 'オフ'}` : '';
+      return say(`${data.name ?? data.user}（${data.user}）、会社: ${data.tenant}、サービス: ${data.service}、承認時の範囲: ${scopeLabel}${access}、ログインの期限: ${data.expires_at}`);
     }
     case 'apps': {
       return listApps(flags);
@@ -1725,6 +1988,11 @@ async function main() {
     case 'request': return request(args[0], flags);
     case 'expose': return expose(args[0], flags);
     case 'export': return exportData(args[0], flags);
+    case 'files-staging': return terminalFiles('staging', args, flags);
+    case 'files-prod': return terminalFiles('prod', args, flags);
+    case 'edit-staging': return editRows('staging', args, flags);
+    case 'edit-prod': return editRows('prod', args, flags);
+    case 'logs': return logs(args[0], flags);
     case 'reset-staging': return resetStaging(args[0], flags);
     case 'stage': return stage(args[0], flags);
     case 'rerun-tests': return rerunTests(args[0], flags);
@@ -1734,7 +2002,7 @@ async function main() {
     case 'cancel':
       return production(command, args[0], flags);
     default:
-      say(readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 33).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
+      say(readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 40).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
       if (command && command !== 'help') process.exitCode = 2;
   }
 }
