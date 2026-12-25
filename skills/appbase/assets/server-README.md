@@ -38,7 +38,7 @@ const saved = await client.call<{ revision: number }>("saveMemo", { text: "明�
 
 | ファイル | ここに書くもの |
 | --- | --- |
-| `app.json` | アプリ名、役割、画面、定期実行、受信設定、接続先。秘密の値は書かない |
+| `app.json` | アプリ名、役割、画面、[機能の名前](reference/server.md#機能の名前)、定期実行、受信設定、接続先。秘密の値は書かない |
 | `server/index.ts` | 公開する関数。共通処理は `server/` 内の別ファイルに分けてもよい |
 | `ui/src/` と `ui/public/` | 表示と入力。画面から業務データの操作を依頼するときは `client.call` を使う |
 | `tests/*.js` | 仮の利用者からの呼び出し。正常系のほか、権限不足、他人の行、改変した引数も試す |

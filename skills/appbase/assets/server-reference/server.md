@@ -17,8 +17,26 @@
 | `schedules` | `app.json` の定期実行 | `{ runId, kind, cursor }` |
 | `webhooks` | 署名を検証した受信 | [受信した JSON 本文](webhooks.md) |
 | `reads` | 管理者が承認した外部読み取り・MCP | 外部からの引数。DB は読み取り専用、外部送信不可 |
+| `uploads.file` | 画面からのファイル送信のたび（開始前） | `{ name, size, type }`。読み取り専用で利用者の権限と種類・大きさを確認し、許可なら true を返す。この関数がないアプリは画面からファイルを受け取らない |
 | `downloads.file` | ファイル取得のたび | `{ id }`。読み取り専用で利用者の権限を確認し、許可なら true を返す |
 | `reports` | 帳票の生成が完了したとき | 生成結果。完了処理と更新が一緒に確定する |
+
+### 機能の名前
+
+`actions` と `reads` の関数には、`app.json` の `features` で業務の言葉の名前を付けます。管理画面の「利用状況」は関数名の代わりにこの名前で「だれが何をどれだけ使っているか」を示します。
+
+```json
+{
+  "features": [
+    { "function": "submitOrder", "name": "注文を確定する", "description": "入力した注文を倉庫へ回す", "group": "受注する" },
+    { "function": "listOrders", "name": "注文を見る", "description": "注文の一覧と出荷の状況を確かめる", "group": "確認する" }
+  ]
+}
+```
+
+- `name` は利用者がすることを「〜を〜する」の形で書きます（40文字まで）。関数名や英語の処理名にしません。
+- `description` は何のために使うかを1文で書きます（省略可、100文字まで）。`group` は目的のまとまりで、同じ言葉を書いた機能が並びます（省略可、20文字まで）。1つのアプリで2〜5種類にします。
+- `actions` と `reads` の関数には、必ず名前を付けます。関数を足す・消す・名前を変えるときは `features` も一緒に直します。名前のない関数や、もうない関数の名前があると、`test` と `check` がその関数名を示して失敗し、本番へ出せません（テストのあるアプリ）。
 
 `app.json` の最小例です。定期実行を使わない場合は `schedules` を省けます。
 
@@ -123,7 +141,10 @@ return db.transaction(async tx => {
 - `ctx.files.delete(id)`: 添付済みファイルを削除します。新規参照とダウンロード発行は即座に止まります（クラウドではファイル作成から 600 秒経過後に既存 Worker がバージョニング有効な S3 へ削除マーカーを追加し、DB 行削除と容量返却を非同期で行います。S3 の旧バージョンはバケットの保持期間中残り、発行済みの署名付き GET URL も最長 60 秒有効な場合があります）。
 - `ctx.files.listZip(id)`・`readZipEntry(id, path)`・`readZipEntryText(id, path, encoding?)`・`extractZip(id, { paths?, maxEntries? })`・`zip({ name, entries })`: ホスト側で ZIP を安全に展開・作成します（最大 500 件、展開合計 100 MiB、単体 25 MiB。暗号化・シンボリックリンク・`..` 等の不正パスは拒否）。HTML・SVG・JavaScript の拡張子制限は展開先の保存名に適用します。ZIP 内の項目を一覧表示、読み取り、作成するときは拡張子による制限はありません。
 - `ctx.util`: `decodeText` / `encodeText` / `gzip` / `gunzip`（連結 gzip 対応） / `sha256` / `hmacSha256` / `uuid` / `parseCsv`（1 回 1.5 MiB まで・出力サイズ上限あり）。
-- `ctx.properties`: `get(key)` / `getAll()` で管理画面に登録した環境設定値（公開設定値。秘密は入れない）を読み取れます。
+- `ctx.properties`: `get(key)` / `getAll()` で管理画面に登録した環境設定値を読み取れます。利用者は設定値を直接読めないので、画面に出す値だけを関数の戻り値に入れます。`getAll()` の結果をそのまま返さないでください。API キーやパスワードは設定値ではなく[接続](connections.md)の秘密の値に入れます。
+- `ctx.people`: アプリを開ける人を読みます。`get(id)`（開けない人は `null`）、`all()`、`list({ after?, limit? })`（1 回 100 人まで、`{ people, next }`）、`attributes()`（部署などの属性のキーと表示名）です。1 人は `{ id, name, roles, attributes }`。社外から招待されたゲストが呼んだときは `attributes` が空です。`db.transaction` の外で呼びます。関数の戻り値は、その関数を呼べる人全員が読めます。`all()` の結果をそのまま返さず、画面に要る人の名前だけに絞ってください。
+
+ブラウザからの送信は `uploads.file` が true を返したときだけ始まります。`throw Error("PDFだけ送れます")` とすると、その文が画面の `AppBaseError` の `details` に届きます。種類は送信側の申告なので、保存するときに `tx.attach` の結果の `type`・`size` も確かめてください。
 
 ブラウザからのダウンロード（`GET /api/files/{id}`）は引き続き `downloads.file` の認可が必要です。ローカルは `Content-Disposition: attachment`・`X-Content-Type-Options: nosniff`・`Cache-Control: no-store` を返し、クラウドは中間応答（303 リダイレクト）に `X-Content-Type-Options: nosniff`・`Cache-Control: no-store` を、最終の S3 署名付き GET 応答に `Content-Disposition: attachment`・`Cache-Control: no-store` を付与します（XML 系は `application/octet-stream` で配信。S3 署名付き GET の仕様上、最終 S3 応答には `X-Content-Type-Options` は付きません）。
 

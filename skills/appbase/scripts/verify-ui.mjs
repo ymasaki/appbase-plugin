@@ -157,9 +157,6 @@ export async function startMockServer(appDir, preview) {
       if (method === 'GET' && apiPath === 'user-attributes') {
         return sendJson(res, 200, { attributes: [] });
       }
-      if (method === 'GET' && apiPath === 'properties') {
-        return sendJson(res, 200, {});
-      }
       if (method === 'GET' && apiPath === 'notifications') {
         return sendJson(res, 200, { notifications: [] });
       }

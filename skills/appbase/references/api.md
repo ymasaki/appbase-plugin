@@ -13,8 +13,10 @@ AppBase のクラウドで、アプリを検査・ステージング・本番・
 |---|---|---|
 | 400 | `invalid_request` | 本文や引数の形が違う |
 | 401 | `unauthorized` | トークンがない・期限切れ・取り消し済み |
+| 403 | `app_creation_request_required`・`app_creation_denied` | 新しいアプリの作成に承認が要る・禁止されている（下の「新しいアプリ」） |
 | 403 | `forbidden` | そのアプリのアプリオーナーでない、会社のメンバーでない、ブラウザからの要求、またはデータ操作に必要な範囲（`scope=deploy_data`・`scope=staging_data`・`scope=staging_data_files`）がない |
-| 404 | `not_found`・`source_not_available` | アプリ ID がこのクラウドに登録されていない・まだ公開されていない・指定バージョンにオンラインソースが保存されていない |
+| 404 | `not_found`・`source_not_available` | アプリ ID がこのクラウドにない・まだ公開されていない・指定バージョンにオンラインソースが保存されていない |
+| 409 | `app_id_taken` | そのアプリ ID は、ほかの人のアプリで使われている |
 | 409 | `publication_failed`・`upload_used`・`external_access_required` | 公開状態、アップロード、許可の不足を調べる |
 | 422 | `invalid`・`invalid_source`・`build_error` | 設定、ソース、ビルドの問題 |
 | 503 | `advisories_unavailable`・`sources_not_available`・`source_docs_not_available` | 脆弱性のデータベースに照合できなかった、オンラインソースビルドが未有効、またはアプリ文書の保存準備が未完了。何も公開していない |
@@ -50,8 +52,10 @@ GET /me            → {"user", "name", "tenant", "service", "login_id", "prod_a
 
 ```
 GET /apps
-→ {"apps": [{"app": "expense", "owner": "you" | null, "environments": {...}, "urls": {...}}]}
+→ {"apps": [{"app": "expense", "owner": "you" | null, "environments": {...}, "urls": {...}}], "creation"?: "allowed" | "request" | "denied"}
 ```
+
+`creation` は、本人が新しいアプリを作れるか（自由に作れる・申請が要る・作れない）。
 
 大規模な登録では `GET /apps?page=1&prefix=<IDの先頭>&cursor=<前回のnext_cursor>` を使う。
 本人所有または未所有のアプリだけを20件まで返し、`next_cursor` と `catalog_id` を添える。
@@ -61,6 +65,19 @@ GET /apps
 全ページを逐次出力する `apps --all` に対応する。
 
 自分がアプリオーナーのアプリと、アプリオーナーのいない登録済みアプリだけが並ぶ。
+
+### 新しいアプリ
+
+会社のメンバーは、空いているアプリ ID で `POST /uploads`・`POST /apps/{app}/stage` を呼べる。公開が始まるときに、その ID が本人のアプリとして登録される。会社が申請制にしているときは、先に申請する。
+
+```
+POST /apps/{app}/creation-request   {"purpose": "<何のアプリか。1000 文字まで>"}
+→ 200 {"id", "app", "state": "pending"}     同じ人の同じ ID の申請待ちは1件で、送り直すと説明が新しくなる
+GET /apps/{app}/creation-request
+→ 200 {"app", "creation": "allowed" | "request" | "denied", "request": {"id", "state": "pending" | "approved" | "rejected", "purpose", "requested_at", "decided_at", "reason", ...} | null}
+```
+
+申請が要らない・すでに自分のアプリのときの `POST` は 409 `app_creation_not_needed`。`POST /check` は、本人が今その ID で公開できないとき `publish_refusal` に理由を返す。
 
 ```
 GET /apps/{app}    （アプリオーナーだけ）

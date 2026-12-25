@@ -9,7 +9,7 @@ description: AppBase の業務アプリを作る、修正する、検証する�
 
 | 作業 | 触る場所 |
 | --- | --- |
-| 表示名、役割、外部接続、定期実行、Webhook の設定 | `app.json` |
+| 表示名、役割、機能の名前（`actions` と `reads` の全関数に `features` で付ける）、外部接続、定期実行、Webhook の設定 | `app.json` |
 | 画面、入力、初期表示の架空データ | `ui/src/`、`ui/public/`、`ui/src/preview.json` |
 | 業務の判断、読み書き、外部通信 | `server/index.ts` と `server/` 内の共通関数 |
 | 成功する例、禁止する例、失敗時の取り消し | `tests/*.js` |
@@ -29,14 +29,14 @@ node "<skill>/scripts/appbase.mjs" <コマンド> ...
 ```sh
 node --version                                   # 20 以上
 node "<skill>/scripts/appbase.mjs" whoami          # ログイン済みか、どの会社のどのサービスか
-node "<skill>/scripts/appbase.mjs" apps            # 使えるアプリ ID
+node "<skill>/scripts/appbase.mjs" apps            # 自分のアプリと、新しいアプリを作れるか
 ```
 
 | 結果 | 次にやること |
 |---|---|
 | `node` がない・20 未満 | [setup.md](references/setup.md) の「ツール」 |
 | `ログインしていません` / `期限切れ` | **1. ログイン**。AppBase のアカウントがまだない人は [setup.md](references/setup.md) |
-| `使えるアプリ ID はありません` | 運用者にアプリ ID の登録を依頼してもらう（[setup.md](references/setup.md) の 2） |
+| `まだ自分のアプリはありません` | 新しいアプリの ID を利用者と決める。申請が要る会社なら `request-app` で申請する（[setup.md](references/setup.md) の 2） |
 | アプリのフォルダ（`app.json` がある）がまだない | **2. 新しく作る** |
 | `AppBase プラグインの新しいバージョン … があります`（標準エラー） | 利用者にそのまま伝え、表示された更新コマンドを実行するか確かめる。勝手に更新しない。古いままでも作業は続けられるが、仕様が変わっていることがある。更新したら起動し直してもらう |
 | アプリのフォルダがある | **3. 作る・直す**、公開を頼まれたら **4. 公開する** |
@@ -95,6 +95,7 @@ node "<skill>/scripts/appbase.mjs" verify-ui <作業フォルダ> --shots <確�
 ```sh
 node "<skill>/scripts/appbase.mjs" stage <アプリのフォルダ> --notes "<利用者向けの変更の説明>"   # check の後に実行。ソースと docs/ を送信してクラウドでビルドし、ステージングへ公開
 node "<skill>/scripts/appbase.mjs" pull <アプリID> <展開先フォルダ> [--env prod|staging]         # 公開済みの自分のアプリのソースと docs/ をクラウドから取得
+node "<skill>/scripts/appbase.mjs" request-app <アプリID> --purpose "<何のアプリか>"               # 新しいアプリの作成を申請（「テナント管理者の承認が必要です」と出たときだけ。承認の確認は --status）
 node "<skill>/scripts/appbase.mjs" request <アプリのフォルダ>                                    # 外部の接続を会社に申請（stage が「外部アクセスの申請が必要です」で止まったとき）
 node "<skill>/scripts/appbase.mjs" status <アプリID>                                            # 各環境のバージョン・世代、ドキュメント確認結果、テストの結果と本番に出せるか、止まっている操作
 node "<skill>/scripts/appbase.mjs" rerun-tests <アプリID>                                       # ステージングのテストを今のエンジンで流し直す（結果待ち・不明のとき）
@@ -105,7 +106,7 @@ node "<skill>/scripts/appbase.mjs" rollback <アプリID> --env prod --confirm-p
 - **`stage` 時は会話内容から変更内容を要約した `--notes` を必ず付ける。** `docs/` だけの更新もそのまま `stage` できる。
 - 本番へ出す前は `status` でステージング世代（`staging.generation`）・ドキュメント確認（`passes_prod_floor`・概要・注意）を確かめて利用者に伝え、明確に承認されたらその世代を `--expected-generation` に付けて `promote` する（`422 doc_required` で止まったら不足項目を補完し `check` → `stage` → `status` をやり直す）。
 - テストのあるアプリは、ステージングのテストが全部通るまで `promote` が止まる（`tests_failed`・結果待ちの `tests_pending`・時間切れなどの `tests_unknown`）。`status` で結果を見て、落ちたら上の手順で直し、結果待ちなら終わるのを待つか `rerun-tests` する。本番にあったテストをなくす変更は `tests_removed` で止まる。テストを外すことを利用者が明確に同意したときだけ `--confirm-tests-removed` を付ける。
-- アプリオーナーのいないアプリでは、最初に `stage` または `request` でアプリを確保した人がアプリオーナーになる。以後はアプリオーナーだけが公開できる。
+- 新しいアプリ ID は、最初に `stage` または `request` した人のアプリとして登録され、その人がアプリオーナーになる（会社が申請制なら、`request-app` の承認が先）。以後はアプリオーナーだけが公開できる。
 - **`--confirm-production` は、利用者が本番に出す・戻すことをこの会話で明確に頼んだときだけ付ける。** 推測で付けない。
 - 公開の結果がわからなかった（時間切れ・通信の失敗）ときは、同じ `stage` を繰り返さない。スクリプトが状態を表示するので、
   止まっている操作があれば利用者に確かめて `resume <操作ID> --app <アプリID>` か `cancel <操作ID> --app <アプリID>` を選ぶ（本番の操作は `--confirm-production`）。

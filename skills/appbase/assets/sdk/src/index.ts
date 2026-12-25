@@ -15,33 +15,6 @@ export interface Screen {
   path: string;
 }
 
-export interface Member {
-  id: string;
-  name: string;
-  roles: string[];
-}
-
-/**
- * Someone who can open this app environment, with the attributes (company, department,
- * employee number...) the tenant administrator shows to members. Empty when the one reading is a
- * guest from outside the company.
- */
-export interface Person extends Member {
-  attributes: Record<string, string>;
-}
-
-/** One page of people, by id; `next` is where the following page starts (`null` at the end). */
-export interface PeoplePage {
-  people: Person[];
-  next: string | null;
-}
-
-/** An attribute the tenant shows to members: its key and display name. */
-export interface UserAttribute {
-  key: string;
-  label: string;
-}
-
 export interface Notification {
   id: string;
   table: string;
@@ -343,32 +316,8 @@ async function request<T>(method: string, path: string, body?: unknown, operator
 
 export interface Client {
   me(): Promise<Me>;
-  users(): Promise<Member[]>;
-  /**
-   * The people who can open this app environment (the same as `users()`), with the attributes
-   * the tenant shows to members, like a directory. A guest reading sees no one's attributes.
-   */
-  people: {
-    /** One page (100 at most, by id). */
-    list(options?: { after?: string; limit?: number }): Promise<PeoplePage>;
-    /** Every page, one after another. */
-    all(): Promise<Person[]>;
-    /** One person; `AppBaseError` 404 for someone who cannot open the app. */
-    get(id: string): Promise<Person>;
-    /** The attributes shown, in the tenant's order. */
-    attributes(): Promise<UserAttribute[]>;
-  };
   /** Invoke one exported action with a JSON value. */
   call<T = unknown>(name: string, input?: unknown): Promise<T>;
-  /**
-   * Settings a tenant administrator (in the cloud, the app owner) sets per environment in the
-   * management console.
-   * Read-only, and visible to every user of the app: never secrets.
-   */
-  properties: {
-    getAll(): Promise<Record<string, string>>;
-    get(key: string): Promise<string | undefined>;
-  };
   /** The person's notifications, newest first (100 at most). */
   notifications: {
     list(options?: { unread?: boolean }): Promise<Notification[]>;
@@ -376,7 +325,7 @@ export interface Client {
     markRead(ids: string[] | "all"): Promise<number>;
   };
   files: {
-    /** Pass the returned id to the action that attaches the file. */
+    /** Only what the server's uploads.file allows. Pass the returned id to the action that attaches the file. */
     upload(file: Blob, name?: string): Promise<FileRef>;
     /** The server authorizes each download through downloads.file. */
     url(id: string): string;
@@ -411,42 +360,11 @@ async function uploadFile(file: Blob, name?: string): Promise<FileRef> {
 export function createClient(): Client {
   return {
     me: () => request<Me>("GET", "me").then((me) => remember(me, me.user)),
-    users: () => request("GET", "users"),
-    people: {
-      list: (options = {}) => {
-        const query = new URLSearchParams();
-        if (options.after !== undefined) query.set("after", options.after);
-        if (options.limit !== undefined) query.set("limit", String(options.limit));
-        const text = query.toString();
-        return request("GET", text ? `people?${text}` : "people");
-      },
-      all: async () => {
-        const out: Person[] = [];
-        let after: string | undefined;
-        for (;;) {
-          const query = after === undefined ? "people" : `people?${new URLSearchParams({ after })}`;
-          const page = await request<PeoplePage>("GET", query);
-          out.push(...page.people);
-          if (page.next === null || page.next === after) return out;
-          after = page.next;
-        }
-      },
-      get: (id) => request("GET", `people/${encodeURIComponent(id)}`),
-      attributes: async () => (await request<{ attributes: UserAttribute[] }>("GET", "user-attributes")).attributes,
-    },
     async call<T>(name: string, input: unknown = null) {
       if (!/^[a-z][A-Za-z0-9_]{0,63}$/.test(name)) {
         throw new TypeError("関数名を確認してください");
       }
       return request<T>("POST", `call/${name}`, input);
-    },
-    properties: {
-      getAll: () => request("GET", "properties"),
-      get: async (key) => {
-        const all = await request<Record<string, string>>("GET", "properties");
-        // Only the environment's own keys: never Object.prototype members like "constructor".
-        return Object.prototype.hasOwnProperty.call(all, key) ? all[key] : undefined;
-      },
     },
     notifications: {
       list: async (options) =>

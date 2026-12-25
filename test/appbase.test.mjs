@@ -164,6 +164,11 @@ function server() {
       if (state.stageStatus !== 200) return send(state.stageStatus, state.stageBody);
       return send(200, { published: true, app: 'demo_app', env: 'staging', version: state.staged.length, operation: 'op', warnings: [], advisories: state.stageAdvisories, urls: { staging: 'https://staging.demo-app.example/', prod: 'https://demo-app.example/', console: 'https://www.example/login' } });
     }
+    // A new app where the company requires a request.
+    if (path === '/apps/meeting_notes/creation-request') {
+      if (req.method === 'POST') { state.creationAsked = body; return send(200, { id: 'ac-1', app: 'meeting_notes', state: 'pending' }); }
+      return send(200, { app: 'meeting_notes', creation: state.creation || 'request', request: state.creationRequest || null });
+    }
     // Outside connections the tenant's policy does not allow: one request per connection.
     if (path === '/apps/demo_app/external-access-requests' && req.method === 'POST') {
       state.requested = body;
@@ -695,6 +700,24 @@ test('login, create, check, stage, production confirmation and an unknown result
     state.stageAdvisories = ['scheduler@0.25.0: GHSA-test（Moderate、修正版なし）'];
     assert.match((await cli('stage', app, '--no-build')).stdout, /脆弱性の注意: scheduler@0\.25\.0: GHSA-test/);
     delete state.stageAdvisories;
+    // Creating apps by the company's rule (#465): asked for, looked up, and said by apps and check.
+    assert.match((await cli('request-app', 'meeting_notes', '--purpose', '議事録を残す')).stdout, /申請しました（申請 ac-1）.*「アプリの作成」で承認/);
+    assert.deepEqual(state.creationAsked, { purpose: '議事録を残す' });
+    assert.match((await cli('request-app', 'meeting_notes', '--status')).stdout, /申請はありません[\s\S]*テナント管理者の承認が必要です/);
+    state.creationRequest = { id: 'ac-1', state: 'rejected', requested_at: '2026-12-25', reason: '別の案で' };
+    assert.match((await cli('request-app', 'meeting_notes', '--status')).stdout, /却下（申請 ac-1[\s\S]*管理者のメモ: 別の案で/);
+    await fails(['request-app', 'meeting_notes'], /使い方: appbase\.mjs request-app/);
+    await fails(['request-app', 'Meeting', '--status'], /使い方: appbase\.mjs request-app/);
+    for (const [creation, said] of [['allowed', /まだ自分のアプリはありません[\s\S]*申請は要りません/], ['request', /request-app <アプリID>/], ['denied', /テナント管理者が禁止しています/]]) {
+      state.appPages = { '': { apps: [], next_cursor: null, catalog_id: 'b'.repeat(64), creation } };
+      assert.match((await cli('apps')).stdout, said);
+    }
+    state.appPages = { '': { apps: [], next_cursor: null, catalog_id: 'b'.repeat(64) } };
+    assert.match((await cli('apps')).stdout, /運用者にアプリ ID の登録を依頼/);
+    delete state.appPages;
+    state.checkOverride = () => ({ ok: true, app: 'demo_app', errors: [], warnings: [], publish_refusal: '新しいアプリ demo_app を作るには、テナント管理者の承認が必要です' });
+    assert.match((await cli('check', app)).stdout, /注意: このままでは公開できません。新しいアプリ demo_app/);
+    delete state.checkOverride;
     const requested = await cli('request', app);
     assert.match(requested.stdout, /chat: 許可されています/);
     assert.match(requested.stdout, /weather: 申請中（申請 req-1）/);
@@ -1087,14 +1110,16 @@ test('app docs: template, check, stage format 1/2, status, promote gate, pull', 
     update(app,{icon:'icon.svg'});
     writeFileSync(join(app, 'ui/public/icon.svg'), '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"/>');
 
-    // 2. check extracts static literal property keys, sends docs, prints doc_check floor/warnings,
+    // 2. check extracts the server code's static literal property keys, sends docs, prints doc_check floor/warnings,
     //    and rejects symlinks, dotfiles, uppercase .MD, non-.md, and oversized files in docs/.
-    writeFileSync(join(app, 'ui/src/main.tsx'), [
-      'const a = client.properties.get("tax_rate");',
-      "const b = client.properties.get('approval_limit');",
+    writeFileSync(join(app, 'server/rates.ts'), [
+      'export const rates = async (properties: any) => {',
+      'const a = await properties.get("tax_rate");',
+      "const b = await properties.get('approval_limit');",
       'const k = "dynamic_ignored";',
-      'const c = client.properties.get(k);',
-      'export const out = [a, b, c];',
+      'const c = await properties.get(k);',
+      'return [a, b, c];',
+      '};',
     ].join('\n'));
     state.checkOverride = (b) => ({
       ok: true,

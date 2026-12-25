@@ -15,6 +15,8 @@
 //                                              (--reset: start again without the local data)
 //   appbase.mjs verify-ui <app_dir> [--shots <dir>] [--json] [--role <id>]
 //                                              verify built UI in a headless browser with mock data
+//   appbase.mjs request-app <app> --purpose <何のアプリか> | request-app <app> --status
+//                                              ask the tenant administrator for a new app ID (only where the company requires it)
 //   appbase.mjs request <app_dir>               ask the tenant administrator to allow outside connections
 //   appbase.mjs expose <app> --file <request.json> [--env staging|prod] | expose <app> --status
 //                                              request what an environment lets members read from outside
@@ -695,7 +697,7 @@ function printCheckTests(t) {
 }
 
 function extractPropertyKeys(dir) {
-  const root = join(dir, 'ui', 'src');
+  const root = join(dir, 'server');
   const st = lstatSync(root, { throwIfNoEntry: false });
   if (!st?.isDirectory()) return [];
   const keys = new Set();
@@ -784,6 +786,7 @@ async function check(dirArg, flags) {
     printDocCheck(data.doc_check);
     ok = data.ok;
     say(ok ? `app.json の検査に合格しました（${data.app}）。` : 'app.json の検査でエラーがありました。');
+    if (typeof data.publish_refusal === 'string') say(`注意: このままでは公開できません。${data.publish_refusal}`);
     printCheckTests(data.tests);
     testsFailed = data.tests?.state === 'done' && data.tests.failed > 0;
   }
@@ -810,6 +813,35 @@ async function request(dirArg, flags) {
   for (const r of requests) say(`${r.connection}: ${REQUEST_STATES[r.state] || r.state}（申請 ${r.id}）`);
   if (!allowed.length && !requests.length) say('外部の接続はありません。申請は要りません。');
   if (requests.some((r) => r.state === 'pending')) say('', 'テナントの管理者が組織ページの「外部アクセス」で承認すると公開できます。承認の後に、もう一度 stage してください。');
+}
+
+// A new app where the company has its administrators approve each one (docs: setup.md 2).
+const CREATION_STATES = { pending: '申請中（テナント管理者の承認待ち）', approved: '承認済み', rejected: '却下' };
+const CREATION = {
+  allowed: '新しいアプリは、空いているアプリ ID を最初に stage すると自分のアプリとして登録されます（申請は要りません）。',
+  request: '新しいアプリを作るには、テナント管理者の承認が必要です: appbase.mjs request-app <アプリID> --purpose "<何のアプリか>"',
+  denied: '新しいアプリの作成は、テナント管理者が禁止しています。必要なときはテナント管理者に相談してください。',
+};
+
+async function requestApp(app, flags) {
+  if (!app || !/^[a-z][a-z0-9_]{0,39}$/.test(app) || Boolean(flags.status) === Boolean(flags.purpose)) {
+    throw new Fail('使い方: appbase.mjs request-app <アプリID> --purpose "<何のアプリか>"、または request-app <アプリID> --status');
+  }
+  const site = currentSite(flags);
+  const token = tokenFor(site);
+  const path = `/apps/${app}/creation-request`;
+  if (flags.purpose) {
+    const { data } = await call(site, 'POST', path, { purpose: flags.purpose }, { token });
+    say(`${data.app}: 申請しました（申請 ${data.id}）。テナント管理者が管理画面の「管理」→「アプリの作成」で承認すると、このアプリ ID で stage できます。`);
+    return;
+  }
+  const { data } = await call(site, 'GET', path, undefined, { token });
+  const r = data.request;
+  if (r) {
+    say(`${data.app}: ${CREATION_STATES[r.state] || r.state}（申請 ${r.id}、${r.requested_at}）`);
+    if (r.reason) say(`  管理者のメモ: ${r.reason}`);
+  } else say(`${data.app}: 申請はありません`);
+  if (r?.state !== 'approved') say(CREATION[data.creation] || '');
 }
 
 // Outside reads with members' tokens (docs/app-api-mcp-design.md 4): the app owner requests what one
@@ -1315,6 +1347,7 @@ function reportTests(t, app) {
     say('テスト（ステージング）: オンラインソースのビルドではないため対象外');
   } else if (s.state === 'done') {
     say(`テスト（ステージング）: ${RESULT_TEXT[s.result] || s.result || '-'}（通過 ${s.passed} / 失敗 ${s.failed} / 不明 ${s.unknown}、${s.ran_at || '-'} に実行）`);
+    if (s.error === 'features_required') say('  app.json の features と関数が合っていません。appbase.mjs check で名前のない関数を確かめてください');
     printTestReport(s.report, '  ');
   } else {
     say(`テスト（ステージング）: ${TESTS_STATE[s.state] || s.state}`);
@@ -1445,7 +1478,8 @@ async function listApps(flags) {
     }
     const next = data.next_cursor;
     if (next == null) {
-      if (!count) say(prefix ? '条件に一致する使えるアプリIDはありません。' : '使えるアプリ ID はありません。運用者にアプリ ID の登録を依頼してください。');
+      if (!count) say(prefix ? '条件に一致するアプリIDはありません。' : CREATION[data.creation] ? 'まだ自分のアプリはありません。' : '使えるアプリ ID はありません。運用者にアプリ ID の登録を依頼してください。');
+      if (!prefix && CREATION[data.creation]) say(CREATION[data.creation]);
       return;
     }
     if (legacy || !apps.length || typeof next !== 'string' || next.length > 2048 || !/^[A-Za-z0-9_-]+$/.test(next) || next === cursor) throw new Fail('一覧の継続情報が正しくありません。全件取得は完了していません');
@@ -1985,6 +2019,7 @@ async function main() {
       if (report.status === 'fail') process.exitCode = 1;
       return;
     }
+    case 'request-app': return requestApp(args[0], flags);
     case 'request': return request(args[0], flags);
     case 'expose': return expose(args[0], flags);
     case 'export': return exportData(args[0], flags);
@@ -2002,7 +2037,7 @@ async function main() {
     case 'cancel':
       return production(command, args[0], flags);
     default:
-      say(readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 40).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
+      say(readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 42).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
       if (command && command !== 'help') process.exitCode = 2;
   }
 }

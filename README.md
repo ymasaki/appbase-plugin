@@ -9,11 +9,11 @@ Mac アプリは要りません。公開は AppBase クラウドの公開 API（
 
 ## 必要なもの
 
-- AppBase のクラウドを使っている会社のメンバーのアカウント（招待制）と、使うアプリ ID の登録
+- AppBase のクラウドを使っている会社のメンバーのアカウント（招待制）
 - Node.js 20 以上と git
 - Claude Code・Codex・Antigravity（`agy`）のどれか
 
-アカウントやアプリ ID がまだない場合は、[初期セットアップ](skills/appbase/references/setup.md) の順に準備してください。
+アカウントがまだない場合は、[初期セットアップ](skills/appbase/references/setup.md) の順に準備してください。
 
 ## 入れる
 

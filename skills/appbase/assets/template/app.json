@@ -4,5 +4,9 @@
   "roles": [
     { "id": "member", "name": "メンバー" },
     { "id": "admin", "name": "管理者" }
+  ],
+  "features": [
+    { "function": "getMemo", "name": "メモを開く", "description": "保存したメモを読む", "group": "メモ" },
+    { "function": "saveMemo", "name": "メモを保存する", "description": "書いた内容を残す", "group": "メモ" }
   ]
 }

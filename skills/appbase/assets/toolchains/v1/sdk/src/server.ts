@@ -161,6 +161,27 @@ export interface ServerProperties {
   get(key: string): Promise<string | undefined>;
 }
 
+/** Someone who can open this app environment, and the attributes (department, employee number...)
+ * the tenant administrator shows to members. Empty when a guest from outside the company calls. */
+export interface Person {
+  id: string;
+  name: string;
+  roles: string[];
+  attributes: Record<string, string>;
+}
+
+/** The people who can open this app environment now. Return only the names a screen needs: what a
+ * function returns reaches everyone who may call it. Call it outside a transaction. */
+export interface ServerPeople {
+  /** One page, by id, at most 100; `next` is where the following page starts (`null` at the end). */
+  list(options?: { after?: string; limit?: number }): Promise<{ people: Person[]; next: string | null }>;
+  all(): Promise<Person[]>;
+  /** `null` when they cannot open the app. */
+  get(id: string): Promise<Person | null>;
+  /** The attributes shown to members: key and display name. */
+  attributes(): Promise<{ key: string; label: string }[]>;
+}
+
 declare global {
   function fetch(url: string, options?: ImmediateFetchOptions): Promise<FetchResponse>;
   /** Kept in the app's log: read it on the console's ログ page or with `appbase.mjs logs`. */
@@ -214,6 +235,7 @@ export interface Context {
   files: ServerFiles;
   util: ServerUtilities;
   properties: ServerProperties;
+  people: ServerPeople;
 }
 
 /** Scheduled functions can write Markdown only to the spaces and paths granted by an administrator. */

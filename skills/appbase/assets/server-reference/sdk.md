@@ -25,10 +25,9 @@ async function load() {
 `call` は [サーバーの actions](server.md) にある関数を1つだけ呼びます。送受信できるのは JSON にできる値です。型引数は受け取るデータの型です。引数と戻り値はサーバーで必要な項目に絞ります。利用者は画面を経由せず同じ関数を直接呼ぶこともできます。なお、アプリ自体が共有されていない場合は `AppBaseError` の `status` が 403、サーバー関数内で `throw Error(...)` した業務エラーや権限エラーは 422 で返ります。
 
 - `client.me()` で本人と役割を取得します。表示の切り替えに使います。サーバー側でも役割と対象行の所有者を確認します。
-- `client.people.list()` と `client.people.get(id)` はアプリを開ける人を取得します。
-- `client.properties.get(key)` は環境ごとに管理者が入力した公開の設定値を読みます。秘密は入れません。
+- アプリを開ける人の一覧と管理画面の設定値は、画面から直接読めません。サーバー関数が `ctx.people`・`ctx.properties` で読み、画面に要る値だけを `call` の戻り値で返します（[サーバー関数](server.md)）。
 - `client.notifications.list()` と `client.notifications.markRead([id])` で自分の通知を扱います。
-- `client.files.upload(file)` でアップロードします。返った ID を `call` で渡し、サーバーで `await tx.attach(id)` と対象行への記録をまとめて確定します。`client.files.url(id)` の取得時はサーバーの `downloads.file` が閲覧を許可したときだけファイルを返します。
+- `client.files.upload(file)` でアップロードします。サーバーの `uploads.file` が許可したときだけ送れます（関数がなければ 403）。返った ID を `call` で渡し、サーバーで `await tx.attach(id)` と対象行への記録をまとめて確定します。`client.files.url(id)` の取得時はサーバーの `downloads.file` が閲覧を許可したときだけファイルを返します。
 
 呼び出し中は二重送信を防ぎます。失敗したときは入力を残して原因と次の操作を示します。応答が届かなかった更新はすでに完了していることがあります。履歴を確認する前に繰り返し実行しません。
 
