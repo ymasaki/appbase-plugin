@@ -101,7 +101,7 @@ GET /apps/{app}    （アプリオーナーだけ）
 ## ステージング
 
 1. `POST /uploads` に `app`（ID）、`size`（バイト数）、`sha256`（アップロードするバイトのハッシュ）を渡す。指定された期限とヘッダーで URL にファイルを送る。認証トークンをこの URL に送らない。
-2. ソースを預ける場合は `POST /apps/{app}/builds` に `upload_id` を送る。ソースは `app`（設定本文）、`server`（`index.ts` を含むファイルの本文）、`ui_src`、`ui_public`、`toolchain`、`format` を含む JSON。ソースのみなら `format` は 1、説明付きは 2、テスト付きは 3。`docs` と `tests` はファイル名と本文の対応を入れる。ステージングの前にビルドが成功していることを確かめる。
+2. ソースを預ける場合は `POST /apps/{app}/builds` に `upload_id` を送る。ソースは `format`（4）、`toolchain`（`v1`）、`app`（設定本文）、`server`（`index.ts` を含むファイルの本文）、`ui`（画面の元ソース。`ui/` からのパスと Base64）、`ui_dist`（ビルドした画面。`ui/dist/` からのパスと Base64）を含む JSON。`ui` に `node_modules`・`dist`・`vendor/appbase-sdk`・`.` で始まる名前は入れない。`ui` に `package.json` があれば `package-lock.json` も要る。サーバーがこれを読み、開発用も含む全パッケージを照合する。説明とテストがあれば `docs` と `tests` にファイル名と本文の対応を入れる。クラウドでビルドするのは `server` だけ。ステージングの前にビルドが成功していることを確かめる。
 3. `POST /apps/{app}/stage` にビルド結果の `candidate_id`、変更点をまとめた `notes` を送る。ビルド済みの成果物を直接アップロードした場合は `upload_id` を使う。その場合、アップロードする JSON の `app` は設定本文、`server` は JS 本文、`files` は画面のファイル名と Base64 データの対応。依存パッケージの情報は `packages` に含める。サーバーコードを `files` に入れない。
 4. `GET /apps/{app}` で公開状態とアプリのテスト結果を確認する。テストをやり直すときは `POST /apps/{app}/tests` に `{}` または `source_id` を指定する。`GET /apps/{app}/source?env=staging` はソースをダウンロードするための情報を返す。受け取ったソースのハッシュを検証してから展開する。
 

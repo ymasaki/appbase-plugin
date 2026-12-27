@@ -6,17 +6,13 @@
   "scripts": {
     "build": "node build.mjs",
     "typecheck": "tsc --noEmit && tsc -p ../server/tsconfig.json",
-    "check": "\"__APPBASE_BIN__\" check .. && npm run typecheck && node build.mjs"
+    "check": "\"__APPBASE_BIN__\" check .. && npm run typecheck && npm run build"
   },
   "dependencies": {
-    "@appbase/sdk": "file:__SDK_DIR__",
-    "react": "^19.0.0",
-    "react-dom": "^19.0.0"
+    "@appbase/sdk": "file:__SDK_DIR__"
   },
   "devDependencies": {
-    "@types/react": "^19.0.0",
-    "@types/react-dom": "^19.0.0",
-    "esbuild": "^0.25.0",
+    "esbuild": "^0.28.2",
     "typescript": "^5.6.0"
   }
 }

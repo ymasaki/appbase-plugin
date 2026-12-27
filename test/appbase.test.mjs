@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
@@ -25,14 +25,21 @@ function settings(dir) {
 function update(dir,changes) {
   writeFileSync(join(dir,'app.json'),JSON.stringify({...settings(dir),...changes}));
 }
+// A build that only copies ui/public to ui/dist: publishing asks no more of an app's own build.
+const COPY=`node -e "const fs=require('fs');fs.rmSync('dist',{recursive:true,force:true});fs.cpSync('public','dist',{recursive:true})"`;
+const LOCK='{"lockfileVersion":3,"packages":{}}';
+const text=(b64)=>Buffer.from(b64,'base64').toString();
 // This contract uses a simulated toolchain. The real esbuild and QuickJS run
 // in the compiler, integration and browser suites.
 function prepare(dir) {
   const app=dir;
   const path=join(dir,'ui/package.json');
   const pkg=JSON.parse(readFileSync(path,'utf8'));
-  pkg.scripts.check='node -e ""';
+  pkg.scripts.check=pkg.scripts.build=COPY;
+  // `stage` installs the lockfile's packages for real: none, so no registry is asked.
+  delete pkg.dependencies; delete pkg.devDependencies;
   writeFileSync(path,JSON.stringify(pkg));
+  writeFileSync(join(dir,'ui/package-lock.json'),LOCK);
     const bin = join(app, 'ui/node_modules/.bin');
     mkdirSync(bin, { recursive: true });
     // A stand-in for esbuild: records its arguments and NODE_PATH, writes a module named after the
@@ -151,18 +158,11 @@ function server() {
       });
     }
     if (path === '/apps/demo_app/stage') {
-      if (body.candidate_id) {
-        const cand = state.builds[body.candidate_id];
-        state.staged.push({ candidate: cand, notes: body.notes });
-        if (state.stageStatus !== 200) return send(state.stageStatus, state.stageBody);
-        state.publishedSource = cand;
-        return send(200, { published: true, app: 'demo_app', env: 'staging', version: state.staged.length, operation: 'op', warnings: state.stageWarnings || [], doc_warnings: state.stageDocWarnings || [], advisories: state.stageAdvisories, urls: { staging: 'https://staging.demo-app.example/', prod: 'https://demo-app.example/', console: 'https://www.example/login' } });
-      }
-      const [key, upload] = Object.entries(state.uploads).find(([, u]) => u.id === body.upload_id);
-      const source = JSON.parse(state.objects[key]);
-      state.staged.push({ upload, source, notes: body.notes });
+      const cand = state.builds[body.candidate_id];
+      state.staged.push({ candidate: cand, notes: body.notes });
       if (state.stageStatus !== 200) return send(state.stageStatus, state.stageBody);
-      return send(200, { published: true, app: 'demo_app', env: 'staging', version: state.staged.length, operation: 'op', warnings: [], advisories: state.stageAdvisories, urls: { staging: 'https://staging.demo-app.example/', prod: 'https://demo-app.example/', console: 'https://www.example/login' } });
+      state.publishedSource = cand;
+      return send(200, { published: true, app: 'demo_app', env: 'staging', version: state.staged.length, operation: 'op', warnings: state.stageWarnings || [], doc_warnings: state.stageDocWarnings || [], advisories: state.stageAdvisories, urls: { staging: 'https://staging.demo-app.example/', prod: 'https://demo-app.example/', console: 'https://www.example/login' } });
     }
     // A new app where the company requires a request.
     if (path === '/apps/meeting_notes/creation-request') {
@@ -506,20 +506,22 @@ test('login, create, check, stage, production confirmation and an unknown result
     await cli('new', join(home, 'demo'), '--id', 'demo_app', '--name', 'デモ', '--no-install');
     const app = join(home, 'demo');
     assert.deepEqual(JSON.parse(readFileSync(join(app, 'appbase.json'), 'utf8')), { toolchain: 'v1', tests_format: 1 });
-    // A project that manages its own npm dependencies uploads a local bundle.
-    rmSync(join(app,'appbase.json'));
     assert.equal(settings(app).id,'demo_app');
     assert.equal(settings(app).name,'デモ');
     assert.ok(existsSync(join(app,'server/index.ts')));
     assert.ok(existsSync(join(app,'ui/vendor/appbase-sdk/src/server.ts')));
     const pkg = JSON.parse(readFileSync(join(app, 'ui/package.json'), 'utf8'));
     assert.equal(pkg.dependencies['@appbase/sdk'], 'file:vendor/appbase-sdk');
-    assert.equal(pkg.scripts.check, 'npm run typecheck && node build.mjs');
+    assert.equal(pkg.scripts.check, 'npm run typecheck && npm run build');
+    // The template brings no screen library: the app chooses its own, or none.
+    assert.deepEqual(Object.keys(pkg.dependencies), ['@appbase/sdk']);
+    assert.deepEqual(Object.keys(pkg.devDependencies).sort(), ['esbuild', 'typescript']);
     assert.ok(existsSync(join(app, 'ui/vendor/appbase-sdk/src/index.ts')));
     const agents = readFileSync(join(app, 'AGENTS.md'), 'utf8');
     assert.ok(!/__[A-Z_]+__/.test(agents + readFileSync(join(app, 'ui/public/index.html'), 'utf8')), 'every placeholder is filled');
     assert.match(agents, /appbase\.mjs check \./);
     assert.match(agents, /# AppBase の業務アプリを書く/);
+    assert.match(agents, /部品と道具は自由に選べます/);
     for (const name of ['server', 'connections', 'webhooks', 'sdk']) assert.ok(existsSync(join(app, `reference/${name}.md`)), `reference/${name}.md is beside AGENTS.md`);
     await fails(['new', app, '--id', 'demo_app', '--name', 'x', '--no-install'], /すでにあります/);
 
@@ -528,12 +530,15 @@ test('login, create, check, stage, production confirmation and an unknown result
     update(app,{icon:'../icon.svg'});
     await fails(['check', app], /ui\/public に置いた \.svg か \.png/);
     update(app,{icon:'icon.svg'});
-    await fails(['check', app], /ui\/public\/icon\.svg がありません/);
-    writeFileSync(join(app, 'ui/public/icon.svg'), '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14"/></svg>');
     const path=join(app,'ui/package.json');
-    const noCheck=JSON.parse(readFileSync(path,'utf8'));
-    noCheck.scripts.check='node -e ""';
-    writeFileSync(path,JSON.stringify(noCheck));
+    const own=JSON.parse(readFileSync(path,'utf8'));
+    own.scripts={};
+    writeFileSync(path,JSON.stringify(own));
+    await fails(['check',app],/scripts に build がありません/);
+    own.scripts.build=COPY;
+    writeFileSync(path,JSON.stringify(own));
+    await fails(['check', app], /ui\/dist\/icon\.svg がありません/);
+    writeFileSync(join(app, 'ui/public/icon.svg'), '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14"/></svg>');
     await fails(['check',app],/esbuild がありません/);
     prepare(app);
     const checked = (await cli('check', app)).stdout;
@@ -542,42 +547,30 @@ test('login, create, check, stage, production confirmation and an unknown result
     assert.equal(JSON.parse(state.lastCheck.app).id,'demo_app');
     assert.ok(state.lastCheck.server.includes('--global-name=appbaseServer'));
     // Stage: the declared size and digest match what reaches storage, and the build is the app's.
-    mkdirSync(join(app, 'ui/dist'), { recursive: true });
-    writeFileSync(join(app, 'ui/dist/index.html'), '<!doctype html><title>デモ</title>');
-    writeFileSync(join(app, 'ui/dist/app.js'), 'console.log(1)');
-    const seenBeforeTests=state.seen.length;
-    await fails(['stage',app,'--no-build'], /テスト付きの公開には appbase\.json/);
-    assert.equal(state.seen.length,seenBeforeTests);
-    rmSync(join(app, 'tests'), { recursive: true, force: true });
+    const dist = join(app, 'ui/dist');
+    rmSync(dist, { recursive: true });
+    await fails(['stage', app, '--no-build'], /ui\/dist\/index\.html がありません/);
+    mkdirSync(dist);
+    writeFileSync(join(dist, 'index.html'), '<!doctype html><title>デモ</title>');
+    writeFileSync(join(dist, 'app.js'), 'console.log(1)');
     await fails(['stage', app, '--no-build'], /ui\/dist\/icon\.svg がありません/);
-    writeFileSync(join(app, 'ui/dist/icon.svg'), readFileSync(join(app, 'ui/public/icon.svg')));
-    // The packages for use come from ui/package-lock.json, read as the engine reads it.
+    writeFileSync(join(dist, 'icon.svg'), readFileSync(join(app, 'ui/public/icon.svg')));
+    // The packages are read from ui/package-lock.json, so an app with packages must send it.
+    rmSync(join(app, 'ui/package-lock.json'));
     await fails(['stage', app, '--no-build'], /ui\/package-lock\.json がありません/);
-    const fixture = (name) => readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8');
-    writeFileSync(join(app, 'ui/package-lock.json'), fixture('package-lock.json'));
+    writeFileSync(join(app, 'ui/package-lock.json'), LOCK);
+    assert.equal(state.staged.length, 0);
+    // Without appbase.json the plugin's own toolchain is used.
+    rmSync(join(app, 'appbase.json'));
     const staged = await cli('stage', app, '--no-build', '--notes', '最初の版');
     assert.match(staged.stdout, /公開しました: demo_app ステージング 版 1/);
-    const sent = state.staged[0];
-    assert.equal(sent.notes, '最初の版');
-    assert.equal(Buffer.from(sent.source.files['index.html'], 'base64').toString(), '<!doctype html><title>デモ</title>');
-    assert.equal(JSON.parse(sent.source.app).id,'demo_app');
-    assert.deepEqual(Object.keys(sent.source).sort(),['app','files','packages','server']);
-    for(const flag of ['--bundle','--platform=neutral','--format=iife','--global-name=appbaseServer','--target=es2022','--metafile=']){
-      assert.ok(sent.source.server.includes(flag),flag);
-    }
-    assert.ok(sent.source.server.endsWith(join(realpathSync(app),'ui/node_modules')));
-    assert.deepEqual(sent.source.packages, JSON.parse(fixture('package-lock.expected.json')), 'the same list as the engine');
-    // With the build's metafile: only what the screens took in (lodash, installed but unused,
-    // is out; typescript, taken in, is in), as the engine reads it.
-    writeFileSync(join(app, 'ui/.build-meta.json'), fixture('build-meta.json'));
-    const seenBeforeMeta = state.seen.length;
-    await cli('stage', app, '--no-build');
-    const taken = JSON.parse(fixture('build-meta.expected.json')).filter((p) => p.name !== 'dayjs');
-    assert.deepEqual(state.staged.at(-1).source.packages, taken);
-    rmSync(join(app, 'ui/.build-meta.json'));
-    // The rest of the test counts its own requests from here as before.
-    state.staged.pop();
-    state.seen.splice(seenBeforeMeta);
+    assert.equal(state.staged[0].notes, '最初の版');
+    const sent = state.staged[0].candidate.source;
+    assert.deepEqual(Object.keys(sent).sort(), ['app', 'docs', 'format', 'server', 'tests', 'toolchain', 'ui', 'ui_dist']);
+    assert.equal(sent.format, 4);
+    assert.equal(sent.toolchain, 'v1');
+    assert.equal(text(sent.ui_dist['index.html']), '<!doctype html><title>デモ</title>');
+    assert.equal(JSON.parse(sent.app).id,'demo_app');
 
     // Production needs the explicit flag, refused before any request.
     const before = state.seen.length;
@@ -641,7 +634,6 @@ test('login, create, check, stage, production confirmation and an unknown result
     const outside = mkdtempSync(join(tmpdir(), 'appbase-outside-'));
     writeFileSync(join(outside, 'index.html'), 'secret');
     writeFileSync(join(outside, 'x.ts'), 'id: x');
-    const dist = join(app, 'ui/dist');
     rmSync(dist, { recursive: true });
     symlinkSync(outside, dist);
     const uploaded = state.staged.length;
@@ -728,8 +720,9 @@ test('login, create, check, stage, production confirmation and an unknown result
     renameSync(join(app,'server/index.ts'),join(app,'server/other.ts'));
     await fails(['stage',app,'--no-build'], /server\/index\.ts がありません/);
     renameSync(join(app,'server/other.ts'),join(app,'server/index.ts'));
-    const stageWith = (extra) => run(process.execPath, [script, 'stage', app, '--no-build'], { env: { ...env, ...extra }, cwd: home });
-    await assert.rejects(stageWith({ SERVER_SIZE: String(1024 * 1024 + 1) }), (e) => {
+    const checksBefore=state.seen.length;
+    const checkWith = (extra) => run(process.execPath, [script, 'check', app], { env: { ...env, ...extra }, cwd: home });
+    await assert.rejects(checkWith({ SERVER_SIZE: String(1024 * 1024 + 1) }), (e) => {
       assert.match(e.stderr,/1 MiB/);
       return true;
     });
@@ -753,14 +746,15 @@ test('login, create, check, stage, production confirmation and an unknown result
     const sdkReal = join(realpathSync(outside), 'sdk/src/server.ts');
     const inputs = (...paths) => ({ SERVER_INPUTS: paths.map((p) => `,${JSON.stringify(p)}:{}`).join('') });
     const rel = (p) => relative(realpathSync(app), p);
-    await stageWith(inputs('server/lib.ts', rel(sdkReal), 'ui/node_modules/@appbase/sdk/src/server.ts', '<data:text/javascript,export default 3>'));
+    await checkWith(inputs('server/lib.ts', rel(sdkReal), 'ui/node_modules/@appbase/sdk/src/server.ts', '<data:text/javascript,export default 3>'));
     for (const leak of [rel(join(realpathSync(outside), 'index.html')), '../../../../../../../etc/hosts', '/etc/hosts', 'ui/node_modules/everything/beside.txt', 'ui/node_modules/elsewhere/index.js', '<stdin>', 'server/missing.ts']) {
-      await assert.rejects(stageWith(inputs('server/lib.ts', leak)), (e) => {
+      await assert.rejects(checkWith(inputs('server/lib.ts', leak)), (e) => {
         assert.ok(e.stderr.includes(`サーバーコードが読み込む ${leak} はアプリの外のファイルです`), `${leak}: ${e.stderr}`);
         return true;
       });
     }
-    assert.equal(state.staged.length,beforeInvalid+1,'oversize or untrusted inputs are never uploaded');
+    assert.equal(state.staged.length,beforeInvalid);
+    assert.equal(state.seen.length,checksBefore+1,'oversize or untrusted inputs are never sent');
     // Outside reads: a request from a JSON file (the env from the file or --env), refusals with
     // their reasons, and the app's requests with the entries a changed definition closed.
     const reqFile = join(home, 'exposure.json');
@@ -849,7 +843,7 @@ test('the update check tells of a newer plugin once a day and never fails a comm
   }
 });
 
-test('cloud source builds: stage with appbase.json, and pull', async () => {
+test('source publishing: stage sends the screens and their source, and pull', async () => {
   const { srv, state, site } = await server();
   const home = mkdtempSync(join(tmpdir(), 'appbase-sources-'));
   const env = { ...process.env, APPBASE_CONFIG_DIR: join(home, 'config'), APPBASE_ALLOW_HTTP: '1' };
@@ -862,32 +856,108 @@ test('cloud source builds: stage with appbase.json, and pull', async () => {
     await cli('login-start', site);
     await cli('login-wait');
 
-    // New app ships appbase.json and stages through /uploads -> /builds -> /stage {candidate_id} without ui/dist.
+    // /uploads -> /builds -> /stage {candidate_id}: the source in ui/ and what its build wrote.
     const app = join(home, 'demo');
     await cli('new', app, '--id', 'demo_app', '--name', 'ソースデモ', '--no-install');
+    prepare(app);
     update(app,{icon:'icon.svg'});
     writeFileSync(join(app, 'ui/public/icon.svg'), '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"/>');
     mkdirSync(join(app, 'server/lib'), { recursive: true });
     writeFileSync(join(app, 'server/lib/sync.ts'), 'export default async function() { return {}; }\n');
+    // Any framework's files and settings come along; what is installed, built or hidden does not.
+    const photo = Buffer.from([0x89, 0x50, 0, 0xff, 0xfe]);
+    const theirs = { 'src/App.vue': '<template/>', 'src/List.svelte': '<p/>', 'src/main.jsx': 'x', 'vite.config.ts': 'export default {}', 'src/assets/photo.png': photo };
+    for (const [rel, body] of Object.entries(theirs)) {
+      mkdirSync(join(app, 'ui', rel, '..'), { recursive: true });
+      writeFileSync(join(app, 'ui', rel), body);
+    }
+    writeFileSync(join(app, 'ui/.env.local'), 'TOKEN=hidden-value');
+    mkdirSync(join(app, 'ui/public/sub'));
+    writeFileSync(join(app, 'ui/public/sub/index.html'), '<p>二つ目</p>');
 
-    const staged = await cli('stage', app, '--no-typecheck', '--notes', 'クラウドビルド');
+    const staged = await cli('stage', app, '--no-typecheck', '--notes', '画面と元ソース');
     assert.match(staged.stdout, /公開しました: demo_app ステージング 版 1/);
-    assert.doesNotMatch(staged.stdout, /旧形式/);
+    assert.match(staged.stdout, /送りません.*ui\/\.env\.local/);
     const cand = state.staged[0].candidate;
-    // The template's example test makes it format 3 (docs and tests).
-    assert.equal(cand.source.format, 3);
+    assert.equal(cand.source.format, 4);
     assert.ok('example.js' in cand.source.tests);
     assert.equal(cand.source.toolchain, 'v1');
-    assert.ok('main.tsx' in cand.source.ui_src);
-    assert.ok('index.html' in cand.source.ui_public);
+    for (const [rel, body] of Object.entries(theirs)) assert.deepEqual(Buffer.from(cand.source.ui[rel], 'base64'), Buffer.from(body), rel);
+    for (const rel of ['package.json', 'package-lock.json', 'src/main.ts', 'build.mjs', 'public/index.html']) assert.ok(rel in cand.source.ui, rel);
+    assert.ok(!Object.keys(cand.source.ui).some((rel) => /^(node_modules|dist|vendor\/appbase-sdk)\/|(^|\/)\./.test(rel)));
+    assert.ok(!JSON.stringify(cand.source).includes(Buffer.from('hidden-value').toString('base64').slice(0, 12)));
+    assert.deepEqual(Object.keys(cand.source.ui_dist).sort(), ['icon.svg', 'index.html', 'styles.css', 'sub/index.html']);
+    // A build that fails publishes nothing.
+    const ownPkg = readFileSync(join(app, 'ui/package.json'), 'utf8');
+    writeFileSync(join(app, 'ui/package.json'), JSON.stringify({ scripts: { build: 'node -e "process.exit(3)"' } }));
+    const seenBeforeFail = state.seen.length;
+    await assert.rejects(cli('stage', app));
+    assert.equal(state.seen.length, seenBeforeFail);
+    // The screens are what the sent source builds, not what this machine has: a file that is not
+    // sent, a package put in by hand or an old ui/dist never reaches them.
+    mkdirSync(join(app, 'ui/node_modules/by-hand'), { recursive: true });
+    writeFileSync(join(app, 'ui/node_modules/by-hand/index.js'), '');
+    writeFileSync(join(home, 'beside.txt'), '');
+    for (const missing of ['.env.local', 'node_modules/by-hand/index.js', '../../beside.txt']) {
+      const build = `node -e "require('fs').readFileSync('${missing}')" && ${COPY}`;
+      writeFileSync(join(app, 'ui/package.json'), JSON.stringify({ scripts: { build } }));
+      await run('npm', ['run', 'build'], { cwd: join(app, 'ui') });
+      await fails(['stage', app], /送る内容だけでは画面をビルドできなかった/);
+    }
+    // npm exec and npx also search the global prefix, independently of PATH.
+    const ui = join(app, 'ui');
+    const prefix = join(home, 'global');
+    const bin = join(prefix, 'bin');
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, 'their-tool'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    writeFileSync(join(ui, 'node_modules/.bin/manual-tool'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const author = {
+      ...env, PATH: `${bin}:${process.env.PATH}`, NPM_CONFIG_PREFIX: prefix,
+      NPM_CONFIG_CACHE: join(home, 'cache'), NPM_CONFIG_REGISTRY: site, NPM_CONFIG_UPDATE_NOTIFIER: 'false',
+      NPM_CONFIG_OFFLINE: 'false', NPM_CONFIG_YES: 'true',
+    };
+    const stage = (tmp = home) => run(process.execPath, [script, 'stage', app], { env: { ...author, TMPDIR: tmp }, cwd: home });
+    const clean = (tmp = home) => assert.deepEqual(readdirSync(tmp).filter(name => name.startsWith('appbase-build-')), []);
+    for (const cmd of ['their-tool', 'npx their-tool', 'npm exec -- their-tool', 'npx manual-tool']) {
+      writeFileSync(join(ui, 'package.json'), JSON.stringify({ scripts: { build: `${cmd} && ${COPY}` } }));
+      await run('npm', ['run', 'build'], { cwd: ui, env: author });
+      await assert.rejects(stage(), /送る内容だけでは画面をビルドできなかった/, cmd);
+      clean();
+    }
+    // A TMPDIR under ui/ would put the original node_modules/.bin back on npm's PATH.
+    const nested = join(ui, '.tmp');
+    mkdirSync(nested);
+    for (const cmd of ['manual-tool', 'npx manual-tool', 'npm exec -- manual-tool']) {
+      writeFileSync(join(ui, 'package.json'), JSON.stringify({ scripts: { build: `${cmd} && ${COPY}` } }));
+      await assert.rejects(stage(nested), /node_modules.*TMPDIR/, cmd);
+      clean(nested);
+    }
+    assert.deepEqual(state.seen.slice(seenBeforeFail), [], 'neither registry lookup nor upload');
+    // The same command is available through both launchers when installed from the lock.
+    const tool = join(ui, 'tool');
+    mkdirSync(tool);
+    writeFileSync(join(tool, 'package.json'), JSON.stringify({ name: 'their-tool', version: '1.0.0', bin: 'cli.js' }));
+    writeFileSync(join(tool, 'cli.js'), '#!/usr/bin/env node\nconsole.log("from lock")\n', { mode: 0o755 });
+    writeFileSync(join(ui, 'package.json'), JSON.stringify({
+      devDependencies: { 'their-tool': 'file:tool' },
+      scripts: { build: `npx their-tool && npm exec -- their-tool && ${COPY}` },
+    }));
+    await run('npm', ['install', '--package-lock-only', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: ui, env: author });
+    assert.equal((await stage()).stdout.match(/from lock/g)?.length, 2);
+    clean();
+    writeFileSync(join(ui, 'package-lock.json'), LOCK);
+    writeFileSync(join(app, 'ui/package.json'), ownPkg);
+    writeFileSync(join(app, 'ui/dist/old.html'), 'old');
+    await cli('stage', app, '--no-typecheck');
+    assert.ok(!('old.html' in state.staged.at(-1).candidate.source.ui_dist));
     assert.equal(cand.source.server['lib/sync.ts'], 'export default async function() { return {}; }\n');
     assert.match(cand.source.docs['app.md'], /<!-- appbase-doc-template -->/);
     assert.match(cand.source.docs['app.md'], /# ソースデモ/);
 
     // Build diagnostics (422) and build timeout (504) are handled distinctly from stage unknown.
     state.buildStatus = 422;
-    state.buildBody = { error: { code: 'build_error', message: 'クラウドビルドでエラーが発生しました', details: [{ file: 'ui/src/main.tsx', line: 3, column: 2, reason: 'syntax_error' }] } };
-    await fails(['stage', app, '--no-typecheck'], /ui\/src\/main\.tsx:3:2: syntax_error/);
+    state.buildBody = { error: { code: 'build_error', message: 'クラウドビルドでエラーが発生しました', details: [{ file: 'server/index.ts', line: 3, column: 2, reason: 'syntax_error' }] } };
+    await fails(['stage', app, '--no-typecheck'], /server\/index\.ts:3:2: syntax_error/);
     state.buildStatus = 504;
     state.buildBody = undefined;
     await assert.rejects(cli('stage', app, '--no-typecheck'), (e) => {
@@ -907,12 +977,30 @@ test('cloud source builds: stage with appbase.json, and pull', async () => {
     // pull restores the workspace cleanly with SHA-256 verification and toolchain assets.
     const pulled = join(home, 'restored');
     const pullOut = (await cli('pull', 'demo_app', pulled, '--env', 'staging', '--no-install')).stdout;
-    assert.match(pullOut, /取得しました: .*demo_app ステージング バージョン 1、toolchain: v1/);
+    assert.match(pullOut, /取得しました: .*demo_app ステージング バージョン 1）/);
+    assert.match(pullOut, /trust-build/);
+    assert.deepEqual(JSON.parse(readFileSync(join(pulled, 'appbase.json'), 'utf8')), { toolchain: 'v1', tests_format: 1, ui_build: 'unreviewed' });
+    for (const [rel, body] of Object.entries(theirs)) assert.deepEqual(readFileSync(join(pulled, 'ui', rel)), Buffer.from(body), rel);
+    // The pulled build is someone else's program: nothing runs it until it is said to be read.
+    const ran = join(home, 'ran');
+    const pulledPkg = JSON.parse(readFileSync(join(pulled, 'ui/package.json'), 'utf8'));
+    pulledPkg.scripts.check = pulledPkg.scripts.build = `node -e "require('fs').writeFileSync(process.env.RAN,'')" && ${COPY}`;
+    writeFileSync(join(pulled, 'ui/package.json'), JSON.stringify(pulledPkg));
+    const ranCli = (...args) => run(process.execPath, [script, ...args], { env: { ...env, RAN: ran }, cwd: home });
+    for (const args of [['check', pulled], ['stage', pulled], ['stage', pulled, '--no-typecheck'], ['test', pulled], ['dev', pulled]]) {
+      await assert.rejects(ranCli(...args), (e) => { assert.match(e.stderr, /誰も確かめていません[\s\S]*trust-build/, args.join(' ')); return true; });
+    }
+    assert.ok(!existsSync(ran));
+    assert.match((await ranCli('trust-build', pulled)).stdout, /確認済み/);
     assert.deepEqual(JSON.parse(readFileSync(join(pulled, 'appbase.json'), 'utf8')), { toolchain: 'v1', tests_format: 1 });
+    await ranCli('stage', pulled);
+    assert.ok(existsSync(ran));
+    assert.deepEqual(state.staged.at(-1).candidate.source.server, cand.source.server);
     assert.ok(existsSync(join(pulled, 'tests/example.js')));
     assert.equal(readFileSync(join(pulled, 'server/lib/sync.ts'), 'utf8'), 'export default async function() { return {}; }\n');
     assert.ok(existsSync(join(pulled, 'ui/package.json')));
     assert.ok(existsSync(join(pulled, 'ui/build.mjs')));
+    assert.equal(readFileSync(join(pulled, 'server/tsconfig.json'), 'utf8'), readFileSync(join(app, 'server/tsconfig.json'), 'utf8'));
     assert.ok(existsSync(join(pulled, 'ui/vendor/appbase-sdk/src/index.ts')));
     assert.ok(existsSync(join(pulled, 'AGENTS.md')));
     assert.ok(existsSync(join(pulled, 'reference/sdk.md')));
@@ -1085,7 +1173,7 @@ test('cloud source builds: stage with appbase.json, and pull', async () => {
   }
 });
 
-test('app docs: template, check, stage format 1/2, status, promote gate, pull', async () => {
+test('app docs: template, check, stage, status, promote gate, pull', async () => {
   const { srv, state, site } = await server();
   const home = mkdtempSync(join(tmpdir(), 'appbase-docs-'));
   const env = { ...process.env, APPBASE_CONFIG_DIR: join(home, 'config'), APPBASE_ALLOW_HTTP: '1' };
@@ -1175,8 +1263,8 @@ test('app docs: template, check, stage format 1/2, status, promote gate, pull', 
     for (const i of [1, 2, 3]) rmSync(join(app, `docs/part${i}.md`));
     delete state.checkOverride;
 
-    // 3. stage sends format=2 with nested docs/, handles doc_check & formatted warnings,
-    //    sends format=1 when docs/ is removed, and treats 503 source_docs_not_available as decided refusal.
+    // 3. stage sends nested docs/, handles doc_check & formatted warnings,
+    //    leaves docs out when docs/ is removed, and treats 503 source_docs_not_available as decided refusal.
     mkdirSync(join(app, 'docs/rules'), { recursive: true });
     writeFileSync(join(app, 'docs/app.md'), '# 文書デモ\n\n## 概要と業務の流れ\n- 目的: 経費の申請と承認の流れを管理するための社内アプリです。\n');
     writeFileSync(join(app, 'docs/rules/billing.md'), '# 請求ルール\n\n締め日メモ。\n');
@@ -1184,7 +1272,7 @@ test('app docs: template, check, stage format 1/2, status, promote gate, pull', 
     const stDoc = (await cli('stage', app, '--no-typecheck', '--notes', '文書あり')).stdout;
     assert.match(stDoc, /ドキュメント（docs\/app\.md）: 本番公開の基準を満たしています/);
     assert.match(stDoc, /注意: 仕様が変わっています \(docs\/app\.md\) \[DOC_POSSIBLY_STALE\]/);
-    assert.equal(state.staged.at(-1).candidate.source.format, 2);
+    const withDocs = state.staged.at(-1).candidate;
     assert.equal(state.staged.at(-1).candidate.source.docs['rules/billing.md'], '# 請求ルール\n\n締め日メモ。\n');
     delete state.stageWarnings;
 
@@ -1201,15 +1289,17 @@ test('app docs: template, check, stage format 1/2, status, promote gate, pull', 
     state.stageStatus = 200;
     delete state.stageBody;
 
-    // format=1 when docs/ is absent.
+    // No docs when docs/ is absent.
     const appNoDoc = join(home, 'nodoc');
     await cli('new', appNoDoc, '--id', 'demo_app', '--name', '文書なし', '--no-install');
     rmSync(join(appNoDoc, 'tests'), { recursive: true });
     rmSync(join(appNoDoc, 'docs'), { recursive: true, force: true });
+    prepare(appNoDoc);
     update(appNoDoc,{icon:'icon.svg'});
     writeFileSync(join(appNoDoc, 'ui/public/icon.svg'), '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"/>');
     await cli('stage', appNoDoc, '--no-typecheck');
-    assert.equal(state.staged.at(-1).candidate.source.format, 1);
+    const withoutDocs = state.staged.at(-1).candidate;
+    assert.equal('tests' in withoutDocs.source, false);
     assert.equal('docs' in state.staged.at(-1).candidate.source, false);
 
     // 4. status displays generation & doc_summary, retries once on mismatch, fails if mismatch persists.
@@ -1281,14 +1371,14 @@ test('app docs: template, check, stage format 1/2, status, promote gate, pull', 
     await cli('promote', 'demo_app', '--confirm-production', '--expected-generation', 'gen-new');
     assert.equal(state.lastPromoteBody.expected_staging_generation, 'gen-new');
 
-    // 6. pull restores docs/ on format=2, succeeds without docs on format=1, and rejects invalid format/docs.
-    state.publishedSource = state.staged.find((s) => s.candidate?.source?.format === 2).candidate;
+    // 6. pull restores docs/, succeeds without them, and rejects an unknown format and unsafe paths.
+    state.publishedSource = withDocs;
     const pulled2 = join(home, 'pulled-f2');
     await cli('pull', 'demo_app', pulled2, '--env', 'staging', '--no-install');
     assert.match(readFileSync(join(pulled2, 'docs/app.md'), 'utf8'), /^# 文書デモ/);
     assert.equal(readFileSync(join(pulled2, 'docs/rules/billing.md'), 'utf8'), '# 請求ルール\n\n締め日メモ。\n');
 
-    state.publishedSource = state.staged.find((s) => s.candidate?.source?.format === 1).candidate;
+    state.publishedSource = withoutDocs;
     const pulled1 = join(home, 'pulled-f1');
     await cli('pull', 'demo_app', pulled1, '--env', 'staging', '--no-install');
     assert.equal(existsSync(join(pulled1, 'docs')), false);
@@ -1305,33 +1395,17 @@ test('app docs: template, check, stage format 1/2, status, promote gate, pull', 
       await fails(['pull', 'demo_app', join(home, `bad-${Math.random().toString(36).slice(2)}`), '--no-install'], pattern);
       delete state.sourceOverride;
     };
-    await badRawPull({ format: 4, toolchain: 'v1', app: '{"id":"demo_app"}', server: {'index.ts':'export const actions={}'},ui_src:{},ui_public:{} }, /形式またはツールチェーンがこのプラグインと一致しません/);
-    await badRawPull({ format: 3, toolchain: 'v1', app: '{"id":"demo_app"}', server: {'index.ts':'export const actions={}'},ui_src:{},ui_public:{} }, /format=3/);
-    await badRawPull({ format: 2, toolchain: 'v1', app: '{"id":"demo_app"}', server: {'index.ts':'export const actions={}'},ui_src:{},ui_public:{}, docs: { 'app.md': '# x' }, tests: { 'a.js': 'x' } }, /format=2/);
-    await badRawPull({ format: 3, toolchain: 'v1', app: '{"id":"demo_app"}', server: {'index.ts':'export const actions={}'},ui_src:{},ui_public:{}, tests: { '../a.js': 'x' } }, /不正なテスト/);
-    await badRawPull({ format: 3, toolchain: 'v1', app: '{"id":"demo_app"}', server: {'index.ts':'export const actions={}'},ui_src:{},ui_public:{}, tests: { 'a..b.js': 'x' } }, /不正なテスト/);
-    await badRawPull({ format: 1, toolchain: 'v1', app: '{"id":"demo_app"}', server: {'index.ts':'export const actions={}'},ui_src:{},ui_public:{}, docs: { 'app.md': '# x' } }, /format=1 に docs が含まれています/);
-    await badRawPull({ format: 2, toolchain: 'v1', app: '{"id":"demo_app"}', server: {'index.ts':'export const actions={}'},ui_src:{},ui_public:{} }, /format=2 に docs がありません/);
-    await badRawPull({ format: 2, toolchain: 'v1', app: '{"id":"demo_app"}', server: {'index.ts':'export const actions={}'},ui_src:{},ui_public:{}, docs: { 'notes.txt': 'x' } }, /不正なドキュメント/);
-    await badRawPull({ format: 2, toolchain: 'v1', app: '{"id":"demo_app"}', server: {'index.ts':'export const actions={}'},ui_src:{},ui_public:{}, docs: { '../evil.md': 'x' } }, /不正なパス/);
-
-    // pull restores server/tsconfig.json from toolchain assets when an archive omits it.
-    const noTsRaw = Buffer.from(JSON.stringify({
-      format: 1, toolchain: 'v1', app: '{"id":"demo_app","name":"デモ","roles":[{"id":"member","name":"メンバー"}]}',
-      server: { 'index.ts': 'export const actions = {};\n' }, ui_src: { 'main.tsx': '' }, ui_public: { 'index.html': '' },
-    }));
-    const noTsSid = sha(noTsRaw);
-    state.sources[noTsSid] = gzipSync(noTsRaw);
-    state.sourceOverride = {
-      app: 'demo_app', env: 'prod', version: 1, generation: 'g', build_id: 'b'.repeat(64),
-      source_id: noTsSid, toolchain: 'v1', url: `http://127.0.0.1:${srv.address().port}/s3-get/${noTsSid}`, expires_at: '2099',
-    };
-    const pulledNoTs = join(home, 'pulled-no-server-tsconfig');
-    await cli('pull', 'demo_app', pulledNoTs, '--no-install');
-    delete state.sourceOverride;
-    assert.ok(existsSync(join(pulledNoTs, 'server/tsconfig.json')));
-    assert.match(readFileSync(join(pulledNoTs, 'server/tsconfig.json'), 'utf8'), /@appbase\/sdk\/server/);
-
+    const archive = (more = {}) => ({ format: 4, toolchain: 'v1', app: '{"id":"demo_app"}', server: { 'index.ts': 'export const actions={}' }, ui: {}, ui_dist: {}, ...more });
+    await badRawPull(archive({ format: 5 }), /形式またはツールチェーンがこのプラグインと一致しません/);
+    for (const format of [1, 2, 3]) await badRawPull(archive({ format }), /古い形式[\s\S]*0\.26\.0/);
+    for (const rel of ['../evil.js', '/evil.js', 'node_modules/esbuild/bin/esbuild', 'src/node_modules/x.js']) {
+      await badRawPull(archive({ ui: { [rel]: 'eA==' } }), /不正なパス/);
+    }
+    await badRawPull(archive({ ui: { 'src/main.js': 1 } }), /不正なパス/);
+    await badRawPull(archive({ tests: { '../a.js': 'x' } }), /不正なテスト/);
+    await badRawPull(archive({ tests: { 'a..b.js': 'x' } }), /不正なテスト/);
+    await badRawPull(archive({ docs: { 'notes.txt': 'x' } }), /不正なドキュメント/);
+    await badRawPull(archive({ docs: { '../evil.md': 'x' } }), /不正なパス/);
   } finally {
     srv.close();
     rmSync(home, { recursive: true, force: true });
@@ -1421,11 +1495,10 @@ test('app tests: tests/ in check, builds, status, promote, rerun and appbase.jso
     for (let i = 0; i < 200; i++) rmSync(join(app, `tests/t${String(i).padStart(3, '0')}.js`));
     assert.equal(state.seen.length, seen, 'invalid tests/ must fail before any API call');
 
-    // stage sends format 3 with the tests and says they run.
+    // stage sends the tests and says they run.
     const staged = (await cli('stage', app, '--no-typecheck')).stdout;
     assert.match(staged, /テストをクラウドで実行中です/);
     const source = state.staged.at(-1).candidate.source;
-    assert.equal(source.format, 3);
     assert.deepEqual(Object.keys(source.tests).sort(), ['example.js', 'limit.js']);
 
     // A folder with tests gets tests_format; an unknown value is refused.

@@ -56,7 +56,8 @@ async function setup(t) {
   for (const dir of ['server', 'ui/src', 'ui/node_modules', 'tests']) mkdirSync(join(app, dir), { recursive: true });
   writeFileSync(join(app, 'app.json'), '{"id":"demo_app","name":"Demo","roles":[]}');
   writeFileSync(join(app, 'server/index.ts'), '');
-  writeFileSync(join(app, 'ui/build.mjs'), '');
+  // The app's own `npm run build`, whatever it is.
+  writeFileSync(join(app, 'ui/package.json'), JSON.stringify({ scripts: { build: 'node -e ""' } }));
   const log = join(root, 'log');
   const env = { ...process.env, APPBASE_NO_UPDATE_CHECK: '1', APPBASE_LOCAL_DIR: join(root, 'local'), ENGINE_LOG: log };
   // A published plugin records its engine and must not run this one instead.

@@ -18,8 +18,10 @@ const HOME = process.env.APPBASE_LOCAL_DIR || join(homedir(), '.cache', 'appbase
 const DEFAULT_PORT = 4310;
 const DIGEST = /^[0-9a-f]{64}$/;
 const LOOK_MS = 500;
-// What a change in the app folder must touch to build again (ui/dist is what a build writes).
-const WATCHED = ['app.json', 'server', join('ui', 'src'), join('ui', 'public'), 'docs'];
+// What a change in the app folder must touch to build again.
+const WATCHED = ['app.json', 'server', 'ui', 'docs'];
+// Installed or built, never a source.
+const NOT_SOURCES = new Set(['node_modules', 'dist', 'vendor']);
 
 function readJson(path) {
   try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return null; }
@@ -90,6 +92,7 @@ function appFolder(dirArg, command) {
   if (!dirArg) throw new Fail(`使い方: appbase.mjs ${command} <アプリのフォルダ>`);
   if (!existsSync(join(dirArg, 'app.json'))) throw new Fail(`${resolve(dirArg)} に app.json がありません`);
   const dir = realpathSync(dirArg);
+  trustedBuild(dir); // the engine, too, bundles the server with the esbuild in ui/node_modules
   if (!existsSync(join(dir, 'ui', 'node_modules'))) throw new Fail(`先に依存を入れてください: (cd "${join(dir, 'ui')}" && npm install)`);
   return dir;
 }
@@ -100,6 +103,14 @@ function run(program, args, options = {}) {
     child.once('error', no);
     child.once('exit', (code) => ok(code ?? 1));
   });
+}
+
+/** Refuses to run the build that came with a pulled app until a person has looked at it: its
+ *  ui/ may be another person's, and a build runs with everything this person can do. */
+export function trustedBuild(dir) {
+  if (readJson(join(dir, 'appbase.json'))?.ui_build === 'unreviewed') {
+    throw new Fail('この画面のビルドは、取得してから誰も確かめていません。ほかの人が書いた処理が、あなたの権限で動きます。ui/package.json の scripts と依存、ビルドの設定ファイルを読み、利用者に内容を伝えて了承を得てから appbase.mjs trust-build <アプリのフォルダ> を実行してください');
+  }
 }
 
 // ---- test --------------------------------------------------------------------------------
@@ -128,7 +139,7 @@ function sources(dir) {
   const found = [];
   const add = (path) => {
     const st = statSync(path, { throwIfNoEntry: false });
-    if (st?.isDirectory()) for (const name of readdirSync(path)) { if (!name.startsWith('.')) add(join(path, name)); }
+    if (st?.isDirectory()) for (const name of readdirSync(path)) { if (!name.startsWith('.') && !NOT_SOURCES.has(name)) add(join(path, name)); }
     else if (st) found.push(`${path} ${st.size} ${st.mtimeMs}`);
   };
   try { for (const at of WATCHED) add(join(dir, at)); } catch { /* removed while looking: the next look sees it */ }
@@ -167,7 +178,7 @@ export async function dev(dirArg, flags = {}) {
   }
 
   const build = async () => {
-    if (await run(process.execPath, ['build.mjs'], { cwd: join(dir, 'ui') }) !== 0) return console.error('画面のビルドに失敗しました。直して保存すると、もう一度ビルドします');
+    if (await run(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['run', 'build', '--silent'], { cwd: join(dir, 'ui') }) !== 0) return console.error('画面のビルドに失敗しました。直して保存すると、もう一度ビルドします');
     let refused = '';
     const code = await new Promise((ok) => {
       const child = spawn(binary, ['--data-dir', data, 'stage', dir], { stdio: ['ignore', 'ignore', 'pipe'] });

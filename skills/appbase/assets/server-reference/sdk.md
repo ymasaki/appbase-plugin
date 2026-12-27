@@ -1,6 +1,6 @@
 # 画面から呼ぶ
 
-`ui/src/main.tsx` が最初の画面です。`ui/public/index.html` から `app.js` を読み込みます。別の画面を追加したら、`app.json` の `screens` に `{"id":"review","name":"承認"}` のように順番に列挙し、2番目以降は `ui/src/review/main.tsx` と `ui/public/review/index.html` を作ります。
+ひな形では `ui/src/main.ts` が最初の画面で、`ui/public/index.html` から `app.js` を読み込みます。別の画面を追加したら、`app.json` の `screens` に `{"id":"review","name":"承認"}` のように順番に列挙し、2番目以降は `ui/src/review/main.ts` と `ui/public/review/index.html` を作ります。ほかの部品や道具を使うときは [画面の部品と道具を選ぶ](frameworks.md) を見ます。
 
 画面を共有されたメンバーはサーバーの公開関数を直接呼べます。画面でボタンを隠しても呼べるため、`ctx.user.roles`、`ctx.user.screens`、対象行の所有者などを関数内で確認します。
 

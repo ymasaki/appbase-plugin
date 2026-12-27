@@ -1,16 +1,16 @@
 ---
 name: appbase
-description: AppBase の業務アプリを作る、修正する、検証する、ステージングや本番へ公開する、戻す、外部からデータを読む、初期設定やログインを行うときに使う。React の画面と TypeScript のサーバー関数をひな形から作り、開発用 API で公開する。
+description: AppBase の業務アプリを作る、修正する、検証する、ステージングや本番へ公開する、戻す、外部からデータを読む、初期設定やログインを行うときに使う。画面（部品は自由）と TypeScript のサーバー関数をひな形から作り、開発用 API で公開する。
 ---
 
 # AppBase アプリの開発と公開
 
-画面は React と TypeScript、業務処理は `server/index.ts` から公開する普通の TypeScript 関数で作る。入力や役割を確かめ、DB を操作するのはサーバー関数。画面は `client.call("関数名", 入力)` で依頼する。新しい会計ルールや承認条件は関数とテストに書く。
+画面は好きな部品で作り、業務処理は `server/index.ts` から公開する普通の TypeScript 関数で作る。入力や役割を確かめ、DB を操作するのはサーバー関数。画面は `client.call("関数名", 入力)` で依頼する。新しい会計ルールや承認条件は関数とテストに書く。
 
 | 作業 | 触る場所 |
 | --- | --- |
 | 表示名、役割、機能の名前（`actions` と `reads` の全関数に `features` で付ける）、外部接続、定期実行、Webhook の設定 | `app.json` |
-| 画面、入力、初期表示の架空データ | `ui/src/`、`ui/public/`、`ui/src/preview.json` |
+| 画面、入力、初期表示の架空データ | `ui/`（`ui/vendor/appbase-sdk` を除く）、`ui/src/preview.json` |
 | 業務の判断、読み書き、外部通信 | `server/index.ts` と `server/` 内の共通関数 |
 | 成功する例、禁止する例、失敗時の取り消し | `tests/*.js` |
 | 利用者向けの目的、使い方、運用上の注意 | `docs/app.md` |
@@ -69,7 +69,13 @@ node "<skill>/scripts/appbase.mjs" new <作業フォルダ> --id <アプリID> -
 node "<skill>/scripts/appbase.mjs" pull <アプリID> <別の作業フォルダ> --env staging
 ```
 
-ひな形は `app.json`・`appbase.json`、SDK、開発手順を含む。最初にアプリ内の `AGENTS.md` を読む。アプリ一覧で見分けやすい [アイコン](references/icon.md) を用意して `app.json` の `icon` に指定する。管理者が設定する秘密をファイルに含めない。
+ひな形は `app.json`・`appbase.json`、SDK、開発手順と、部品を使わない小さな画面を含む。画面の部品は利用者の希望と作るものに合わせて選ぶ。React・Vue・Svelte などを使うときは、作業フォルダの `reference/frameworks.md` に従って足す。最初にアプリ内の `AGENTS.md` を読む。アプリ一覧で見分けやすい [アイコン](references/icon.md) を用意して `app.json` の `icon` に指定する。管理者が設定する秘密をファイルに含めない。
+
+`pull` で取り出したアプリは、ほかの人が書いたビルドの処理を含むことがある。`check`・`test`・`dev`・`stage` は確認が済むまで止まる。`ui/package.json` の `scripts` と依存、ビルドの設定ファイルを読み、何が動くかを利用者に伝えて了承を得てから次を実行する。確かめずに実行しない。
+
+```sh
+node "<skill>/scripts/appbase.mjs" trust-build <作業フォルダ>
+```
 
 ## 3. 作る・直す
 
@@ -93,7 +99,7 @@ node "<skill>/scripts/appbase.mjs" verify-ui <作業フォルダ> --shots <確�
 [deploy.md](references/deploy.md) の手順で行う。要点:
 
 ```sh
-node "<skill>/scripts/appbase.mjs" stage <アプリのフォルダ> --notes "<利用者向けの変更の説明>"   # check の後に実行。ソースと docs/ を送信してクラウドでビルドし、ステージングへ公開
+node "<skill>/scripts/appbase.mjs" stage <アプリのフォルダ> --notes "<利用者向けの変更の説明>"   # check の後に実行。送る内容だけで画面をビルドし、元ソースと docs/ と一緒に送ってステージングへ公開
 node "<skill>/scripts/appbase.mjs" pull <アプリID> <展開先フォルダ> [--env prod|staging]         # 公開済みの自分のアプリのソースと docs/ をクラウドから取得
 node "<skill>/scripts/appbase.mjs" request-app <アプリID> --purpose "<何のアプリか>"               # 新しいアプリの作成を申請（「テナント管理者の承認が必要です」と出たときだけ。承認の確認は --status）
 node "<skill>/scripts/appbase.mjs" request <アプリのフォルダ>                                    # 外部の接続を会社に申請（stage が「外部アクセスの申請が必要です」で止まったとき）

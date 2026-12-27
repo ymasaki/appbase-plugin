@@ -33,6 +33,7 @@
 //                                              what the app's server functions logged (requires login --data)
 //   appbase.mjs reset-staging <app> --confirm <app> [--wait] [--timeout <sec>]
 //                                              reset staging data only (requires login --staging-data or --data; prod always refused)
+//   appbase.mjs trust-build <app_dir>         after reading a pulled app's ui/ build, let check, stage and dev run it
 //   appbase.mjs stage <app_dir> [--notes <text>] [--no-typecheck] [--no-build]
 //   appbase.mjs promote <app> --confirm-production [--expected-generation <uuid>] [--confirm-tests-removed]
 //   appbase.mjs rerun-tests <app> [--source <source_id>]   run staging's tests again with the current engine
@@ -44,12 +45,12 @@
 // moves the credentials directory.
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
-import { dev, Fail, runTests } from './local.mjs';
+import { dev, Fail, runTests, trustedBuild } from './local.mjs';
 import { formatReport, verifyUi } from './verify-ui.mjs';
 
 const SKILL = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -70,7 +71,11 @@ const MAX_TEST_FILES = 200;
 const MAX_TEST_BYTES = 1024 * 1024;
 const TEST_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]*\.js$/;
 const TESTS_FORMAT = 1;
-const UI_SRC_EXTS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.css', '.json']);
+const SOURCE_FORMAT = 4;
+// AGENTS.md's line on the screens. The Mac app's Studio fills in its own, narrower one.
+const SCREEN_RULES = '画面は `ui/` にあり、部品と道具は自由に選べます。ひな形は部品なしの TypeScript です。`ui/` で `npm run build` を実行すると `ui/dist/` に画面ができる約束だけを守ります。React・Vue・Svelte などを足す前に `reference/frameworks.md` を読みます。`ui/vendor/appbase-sdk` は変更しません。';
+const MAX_UI_FILE = 3 * 1024 * 1024;
+const MAX_UI_FILES = 1000;
 const PROPERTY_SCAN_EXTS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs']);
 const SERVER_EXTS = new Set(['.ts', '.js', '.mjs', '.json']);
 const MAX_JSON = 60 * 1024; // the cloud's WAF refuses request bodies over 64 KiB
@@ -291,11 +296,11 @@ async function logout(flags) {
 function appDir(dirArg, { dist = false } = {}) {
   let dir;
   try { dir = realpathSync(resolve(dirArg || '.')); } catch { throw new Fail(`${resolve(dirArg || '.')} がありません`); }
-  for (const rel of dist ? ['server', 'ui', 'ui/dist'] : ['server']) {
+  for (const rel of dist ? ['server', 'ui', 'ui/dist'] : ['server', 'ui']) {
     let st;
     try { st = lstatSync(join(dir, rel)); } catch { st = null; }
     if (!st?.isDirectory()) {
-      if (rel === 'ui/dist' && !st) throw new Fail('ui/dist/index.html がありません。先に cd ui && npm run check でビルドしてください');
+      if (rel === 'ui/dist' && !st) throw new Fail('ui/dist/index.html がありません。ui で npm run build を実行し、ui/dist に画面を書き出してください');
       throw new Fail(`${rel} は実際のフォルダである必要があります（リンクは使えません）: ${dir}`);
     }
   }
@@ -331,22 +336,28 @@ function readIcon(text) {
 }
 /**
  * Every app shows its icon in the company's app list and as its favicon (app.json `icon`):
- * this tool does not check or publish an app without one. `dist`: the built file must be there.
+ * this tool does not check or publish an app without one.
  */
-function requireIcon(dir, { dist = false } = {}) {
+const ICON_HOW = 'references/icon.md の手順でアイコンを作ってください（アプリの目的から候補を描いて選ぶ「おまかせ」もできます）';
+
+function iconPath(dir) {
   const icon = readIcon(readFileSync(join(dir, 'app.json'), 'utf8'));
-  const how = 'references/icon.md の手順でアイコンを作ってください（アプリの目的から候補を描いて選ぶ「おまかせ」もできます）';
-  if (!icon) throw new Fail(`アプリのアイコンがありません。app.json に "icon": "icon.svg" のように書きます。${how}`);
+  if (!icon) throw new Fail(`アプリのアイコンがありません。app.json に "icon": "icon.svg" のように書きます。${ICON_HOW}`);
   if (icon.length > 100 || !/^[A-Za-z0-9_.-]+(\/[A-Za-z0-9_.-]+)*\.(svg|png)$/.test(icon) || icon.split('/').some((p) => p === '.' || p === '..')) {
     throw new Fail(`app.json の icon（${icon}）は ui/public に置いた .svg か .png のファイルを、100 文字以内で icon.svg のように書いてください`);
   }
-  const places = dist ? ['dist'] : ['public', 'dist'];
-  const found = places.map((p) => ({ p, st: lstatSync(join(dir, 'ui', p, icon), { throwIfNoEntry: false }) })).find(({ st }) => st?.isFile());
-  if (!found) {
-    throw new Fail(`アイコンのファイル ui/${dist ? 'dist' : 'public'}/${icon} がありません。${how}`);
+  return icon;
+}
+
+/** The icon as it is published: wherever the app keeps it, its build puts it in ui/dist. */
+function requireIcon(dir) {
+  const icon = iconPath(dir);
+  const st = lstatSync(join(dir, 'ui', 'dist', icon), { throwIfNoEntry: false });
+  if (!st?.isFile()) {
+    throw new Fail(`アイコンのファイル ui/dist/${icon} がありません。ひな形のビルドは ui/public のファイルを ui/dist に写します。${ICON_HOW}`);
   }
-  if (found.st.size === 0 || found.st.size > 65536) {
-    throw new Fail(`アイコンのファイル ui/${found.p}/${icon} は 1 バイト以上 64 KiB 以下にしてください。${how}`);
+  if (st.size === 0 || st.size > 65536) {
+    throw new Fail(`アイコンのファイル ui/dist/${icon} は 1 バイト以上 64 KiB 以下にしてください。${ICON_HOW}`);
   }
   return icon;
 }
@@ -357,7 +368,7 @@ function appId(dir) {
 }
 function distFiles(dir) {
   const root = join(dir, 'ui', 'dist');
-  if (!existsSync(join(root, 'index.html'))) throw new Fail('ui/dist/index.html がありません。先に cd ui && npm run check でビルドしてください');
+  if (!existsSync(join(dir, 'ui', 'dist', 'index.html'))) throw new Fail('ui/dist/index.html がありません。ui で npm run build を実行し、ui/dist に画面を書き出してください');
   const files = {};
   let total = 0;
   const visit = (at) => {
@@ -405,97 +416,24 @@ function checkInputs(metafile, cwd, roots) {
     }
   }
 }
-/** The npm packages a build takes in (#219), as {name, version} sorted by name then version
- * without repeats. With ui/.build-meta.json (esbuild's metafile, which the template's build.mjs
- * writes) newer than the build: each file it and the server took in from node_modules/, as
- * ui/package-lock.json records that package (development ones too: they are served; links,
- * as the SDK, not). Without it: every package installed for use (not dev, not a link). The
- * engine reads them the same way (cloud/advisories.rs from_inputs and from_lockfile); both are
- * tested on plugin/test/fixtures. The deploy API checks the list against the open
- * vulnerability database (OSV) and refuses known vulnerable versions. */
-const NPM_NAME = /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
-const UI_META = join('ui', '.build-meta.json');
-function readLock(dir) {
-  const path = join(dir, 'ui', 'package-lock.json');
-  let st;
-  try { st = lstatSync(path); } catch { throw new Fail('ui/package-lock.json がありません。cd ui && npm install してから公開してください'); }
-  if (!st.isFile() || st.size > 8 * 1024 * 1024) throw new Fail('ui/package-lock.json は 8 MiB までの通常のファイルにしてください');
-  let lock;
-  try { lock = JSON.parse(readFileSync(path, 'utf8')); } catch { throw new Fail('ui/package-lock.json を読めません'); }
-  if (!(lock.lockfileVersion >= 2)) throw new Fail('ui/package-lock.json が古い形式です。npm 7 以上で npm install をやり直してください');
-  if (!lock.packages || typeof lock.packages !== 'object') throw new Fail('ui/package-lock.json に packages がありません');
-  return lock.packages;
-}
-const lockPackage = (key, entry) => {
-  const at = key.lastIndexOf('node_modules/');
-  if (at < 0 || !entry || typeof entry.version !== 'string') return null;
-  return { name: typeof entry.name === 'string' ? entry.name : key.slice(at + 'node_modules/'.length), version: entry.version };
-};
-/** The lock key of the package an input path is in: from the first node_modules/ (the server's
- * inputs start with ui/) to the package's folder after the last one (@scope/name is two). */
-function packageKey(input) {
-  const first = input.indexOf('node_modules/');
-  if (first < 0) return null;
-  const path = input.slice(first);
-  const last = path.lastIndexOf('node_modules/') + 'node_modules/'.length;
-  const parts = path.slice(last).split('/');
-  if (!parts[0]) return null;
-  let name = parts[0];
-  if (name.startsWith('@')) { if (!parts[1]) return null; name = `${name}/${parts[1]}`; }
-  return path.slice(0, last) + name;
-}
-function sortedPackages(seen) {
-  // Byte order, as the engine sorts its strings.
-  const bytes = (s) => Buffer.from(s, 'utf8');
-  const list = [...seen.values()].sort((a, b) => Buffer.compare(bytes(a.name), bytes(b.name)) || Buffer.compare(bytes(a.version), bytes(b.version)));
-  if (list.length > 2000) throw new Fail('依存パッケージが多すぎます（2000 まで）');
-  for (const p of list) {
-    if (p.name.length > 214 || !NPM_NAME.test(p.name) || !/^[0-9][0-9A-Za-z.+-]{0,63}$/.test(p.version)) {
-      throw new Fail(`依存パッケージの名前か版が読めません: ${p.name.slice(0, 80)}@${p.version.slice(0, 40)}`);
-    }
+/** Builds the screens with whatever the app uses: `check` when it has one (types too), else
+ * `build`. Either must leave ui/dist. */
+function buildUi(dir, { typecheck = true, env } = {}) {
+  trustedBuild(dir);
+  const ui = join(dir, 'ui');
+  let scripts;
+  try { scripts = JSON.parse(readFileSync(join(ui, 'package.json'), 'utf8')).scripts || {}; } catch (e) {
+    if (e.code === 'ENOENT') return; // plain files the author keeps in ui/dist
+    throw new Fail('ui/package.json を JSON として読めません');
   }
-  return list;
+  const script = typecheck && scripts.check ? 'check' : 'build';
+  if (!scripts[script]) throw new Fail('ui/package.json の scripts に build がありません。ui/dist に画面を書き出すコマンドを書いてください');
+  npm(ui, ['run', script], env);
 }
-function lockPackages(dir) {
-  const seen = new Map();
-  for (const [key, entry] of Object.entries(readLock(dir))) {
-    if (!entry || entry.dev === true || entry.link === true) continue;
-    const p = lockPackage(key, entry);
-    if (p) seen.set(`${p.name}\u0000${p.version}`, p);
-  }
-  return sortedPackages(seen);
-}
-function usedPackages(dir, inputs) {
-  const lock = readLock(dir);
-  const seen = new Map();
-  for (const input of inputs) {
-    const key = packageKey(input);
-    if (!key) continue;
-    const entry = lock[key];
-    if (!entry) throw new Fail(`ビルドに取り込まれた ${key.slice(0, 200)} が ui/package-lock.json にありません。cd ui && npm install し直してから公開してください`);
-    if (entry.link === true) continue;
-    const p = lockPackage(key, entry);
-    if (!p) throw new Fail(`ui/package-lock.json の ${key.slice(0, 200)} に版がありません`);
-    seen.set(`${p.name}\u0000${p.version}`, p);
-  }
-  return sortedPackages(seen);
-}
-/** What the build took in, when its metafile is there and not older than the build. */
-function buildPackages(dir, serverInputs) {
-  const meta = join(dir, UI_META);
-  let st, built;
-  try { st = lstatSync(meta); } catch { st = null; }
-  try { built = statSync(join(dir, 'ui', 'dist', 'index.html')).mtimeMs; } catch { built = null; }
-  if (!st || !st.isFile() || st.size > 16 * 1024 * 1024 || built === null || st.mtimeMs + 60_000 < built) return lockPackages(dir);
-  let inputs;
-  try { inputs = JSON.parse(readFileSync(meta, 'utf8')).inputs; } catch { inputs = null; }
-  if (!inputs || typeof inputs !== 'object') throw new Fail('ui/.build-meta.json を読めません。cd ui && npm run build し直してください');
-  return usedPackages(dir, [...Object.keys(inputs), ...serverInputs]);
-}
-function bundleServer(dir, taken = []) {
+function bundleServer(dir) {
   const modules = join(dir, 'ui', 'node_modules');
   const esbuild = join(modules, '.bin', process.platform === 'win32' ? 'esbuild.cmd' : 'esbuild');
-  if (!existsSync(esbuild)) throw new Fail('サーバーコードを束ねる esbuild がありません。ui で npm install してから公開してください');
+  if (!existsSync(esbuild)) throw new Fail('サーバーコードの検査に使う esbuild がありません。ui で npm install -D esbuild を実行してください');
   const roots = allowedRoots(dir, modules);
   const out = mkdtempSync(join(tmpdir(), 'appbase-server-'));
   try {
@@ -514,7 +452,6 @@ function bundleServer(dir, taken = []) {
     }
     const metafile = readFileSync(meta, 'utf8');
     checkInputs(metafile, dir, roots);
-    taken.push(...Object.keys(JSON.parse(metafile).inputs));
     const bytes = readFileSync(target);
     if (!bytes.length || bytes.length > MAX_SERVER_BYTES) throw new Fail('server.js のサイズを確認してください（1 MiB まで）');
     return bytes.toString('utf8');
@@ -522,8 +459,8 @@ function bundleServer(dir, taken = []) {
     rmSync(out, { recursive: true, force: true });
   }
 }
-function npm(dir, args) {
-  execFileSync(process.platform === 'win32' ? 'npm.cmd' : 'npm', args, { cwd: dir, stdio: 'inherit' });
+function npm(dir, args, env = process.env) {
+  execFileSync(process.platform === 'win32' ? 'npm.cmd' : 'npm', args, { cwd: dir, stdio: 'inherit', env });
 }
 
 // ---- commands ----------------------------------------------------------------------------
@@ -557,8 +494,8 @@ function create(dirArg, flags) {
         if (!text.includes(from)) throw new Fail(`ひな形が想定と違います（${file}）。プラグインを更新してください`);
         text = text.split(from).join(to);
       }
-      const values = { APP_ID: id, APP_NAME: named[file] ?? name, SDK_DIR: 'vendor/appbase-sdk', SERVER_REFERENCE: reference };
-      text = text.replace(/__(APP_ID|APP_NAME|SDK_DIR|SERVER_REFERENCE)__/g, (_, key) => values[key]);
+      const values = { APP_ID: id, APP_NAME: named[file] ?? name, SDK_DIR: 'vendor/appbase-sdk', SCREEN_RULES, SERVER_REFERENCE: reference };
+      text = text.replace(/__(APP_ID|APP_NAME|SDK_DIR|SCREEN_RULES|SERVER_REFERENCE)__/g, (_, key) => values[key]);
       writeFileSync(path, text);
     };
     fill('app.json');
@@ -656,7 +593,7 @@ function collectTests(dir) {
 // tests refuses the folder instead of publishing it without them (docs/server-runtime.md).
 function markTests(dir, cfg, tests) {
   if (!cfg || cfg.testsFormat || !Object.keys(tests).length) return;
-  writeAppBaseConfig(dir, cfg.toolchain);
+  writeAppBaseConfig(dir, cfg.toolchain, { unreviewed: cfg.uiBuild === 'unreviewed' });
   cfg.testsFormat = TESTS_FORMAT;
 }
 
@@ -752,8 +689,9 @@ function printDocCheck(dc) {
 async function check(dirArg, flags) {
   const dir = appDir(dirArg);
   const app = settingsText(dir);
+  iconPath(dir);
+  buildUi(dir);
   const icon = requireIcon(dir);
-  npm(join(dir, 'ui'), ['run', 'check']);
   const server = bundleServer(dir);
   const docs = collectDocs(dir);
   const propertyKeys = extractPropertyKeys(dir);
@@ -921,7 +859,7 @@ function readAppBaseConfig(dir) {
   let cfg;
   try { cfg = JSON.parse(readFileSync(path, 'utf8')); } catch { throw new Fail('appbase.json を JSON として読めません'); }
   if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) throw new Fail('appbase.json の形式が違います');
-  const unknownKeys = Object.keys(cfg).filter((k) => k !== 'toolchain' && k !== 'tests_format');
+  const unknownKeys = Object.keys(cfg).filter((k) => !['toolchain', 'tests_format', 'ui_build'].includes(k));
   if (unknownKeys.length) throw new Fail(`appbase.json に未知の項目があります: ${unknownKeys.join('、')}`);
   if (typeof cfg.toolchain !== 'string' || !TOOLCHAIN_RE.test(cfg.toolchain)) {
     throw new Fail(`appbase.json の toolchain（${String(cfg.toolchain)}）が正しくありません`);
@@ -929,23 +867,24 @@ function readAppBaseConfig(dir) {
   if (cfg.tests_format !== undefined && cfg.tests_format !== TESTS_FORMAT) {
     throw new Fail(`appbase.json の tests_format（${String(cfg.tests_format)}）にこのプラグインは対応していません。プラグインを更新してください`);
   }
-  return { toolchain: cfg.toolchain, testsFormat: cfg.tests_format };
+  return { toolchain: cfg.toolchain, testsFormat: cfg.tests_format, uiBuild: cfg.ui_build };
 }
 
 // appbase.json: the toolchain, and tests_format when the folder has (or may get back) tests: a
 // folder this plugin made or pulled, or one with tests/. A plugin that does not know tests
 // refuses such a folder instead of publishing it without them (docs/server-runtime.md).
-function writeAppBaseConfig(dir, toolchain, tests = true) {
-  const cfg = tests ? { toolchain, tests_format: TESTS_FORMAT } : { toolchain };
+// `ui_build: 'unreviewed'`: pulled, and nobody has looked at its build yet (`trustedBuild`).
+function writeAppBaseConfig(dir, toolchain, { unreviewed = false } = {}) {
+  const cfg = { toolchain, tests_format: TESTS_FORMAT, ...(unreviewed ? { ui_build: 'unreviewed' } : {}) };
   writeFileSync(join(dir, 'appbase.json'), JSON.stringify(cfg, null, 2) + '\n');
 }
 
-function toolchainAssetDir(toolchain) {
-  const dir = join(SKILL, 'assets', 'toolchains', toolchain);
-  if (!existsSync(join(dir, 'ui', 'package.json'))) {
-    throw new Fail(`このプラグインはツールチェーン ${toolchain} に対応していません。プラグインを更新してください`);
-  }
-  return dir;
+function trustBuild(dirArg) {
+  if (!dirArg) throw new Fail('使い方: appbase.mjs trust-build <アプリのフォルダ>');
+  const dir = appDir(dirArg);
+  const cfg = readAppBaseConfig(dir);
+  if (cfg?.uiBuild === 'unreviewed') writeAppBaseConfig(dir, cfg.toolchain);
+  say('画面のビルドを、確認済みにしました。ui で npm run build を実行できます。');
 }
 
 function isSafeRelPath(rel) {
@@ -990,51 +929,48 @@ function collectTextTree(root, label, exts, state) {
   return out;
 }
 
-function collectPublicFiles(dir) {
-  const root = join(dir, 'ui', 'public');
-  const st = lstatSync(root, { throwIfNoEntry: false });
-  if (!st?.isDirectory()) throw new Fail('ui/public は実際のフォルダである必要があります（リンクは使えません）');
-  regularTree(root);
+/** ui/ as its author wrote it, for any framework: everything but what is installed or built
+ * (node_modules, dist, the SDK this plugin puts in) and hidden files, which may hold secrets. */
+function collectUi(dir) {
+  const root = join(dir, 'ui');
   const out = {};
+  const hidden = [];
   let total = 0;
-  const entries = [];
   const walk = (at) => {
     for (const entry of readdirSync(at, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
-      if (entry.name.startsWith('.')) throw new Fail(`ui/public に隠しファイルは含められません: ${entry.name}`);
       const full = join(at, entry.name);
-      if (entry.isDirectory()) { walk(full); continue; }
       const rel = relative(root, full).split(sep).join('/');
-      if (!isSafeRelPath(rel)) throw new Fail(`ui/public に不正なパスがあります: ${rel}`);
+      if (entry.name === 'node_modules' || rel === 'dist' || rel === 'vendor/appbase-sdk') continue;
+      if (entry.name.startsWith('.')) { if (entry.name !== '.DS_Store') hidden.push(rel); continue; }
+      if (entry.isDirectory()) { walk(full); continue; }
+      if (!entry.isFile()) throw new Fail(`ui にリンクや特殊なファイルは置けません: ui/${rel}`);
+      if (!isSafeRelPath(rel)) throw new Fail(`ui に不正なパスがあります: ${rel}`);
       const bytes = readFileSync(full);
       total += bytes.length;
-      if (bytes.length > 3 * 1024 * 1024 || total > MAX_BUNDLE * 0.7) {
-        throw new Fail('ui/public が大きすぎます（1 ファイル 3 MiB まで、全体で約 11 MiB まで）');
-      }
-      entries.push([rel, bytes.toString('base64')]);
+      if (bytes.length > MAX_UI_FILE || total > MAX_BUNDLE * 0.7) throw new Fail(`ui のソースが大きすぎます（1 ファイル 3 MiB まで、全体で約 11 MiB まで）: ui/${rel}`);
+      out[rel] = bytes.toString('base64');
+      if (Object.keys(out).length > MAX_UI_FILES) throw new Fail(`ui のソースが多すぎます（${MAX_UI_FILES} 件まで）。ビルドの出力は ui/dist に書き出してください`);
     }
   };
   walk(root);
-  entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  for (const [k, v] of entries) out[k] = v;
-  if (!('index.html' in out)) throw new Fail('ui/public/index.html がありません');
+  if (out['package.json'] !== undefined && out['package-lock.json'] === undefined) {
+    throw new Fail('ui/package-lock.json がありません。cd ui && npm install してから公開してください');
+  }
+  if (hidden.length) say(`注意: 名前が . で始まるファイルは送りません（公開する画面のビルドに使わず、取得したときにも戻りません）: ${hidden.map((f) => `ui/${f}`).join('、')}`);
   return out;
 }
 
-function collectSourceUpload(dir, toolchain) {
+function collectSource(dir, toolchain) {
   const state = { files: 0, bytes: 0, seenLower: new Set() };
-  const ui_src = collectTextTree(join(dir, 'ui', 'src'), 'ui/src', UI_SRC_EXTS, state);
-  if (!('main.tsx' in ui_src)) throw new Fail('ui/src/main.tsx がありません');
   const server = collectTextTree(join(dir, 'server'), 'server', SERVER_EXTS, state);
-  const ui_public = collectPublicFiles(dir);
+  const ui = collectUi(dir);
   const app = settingsText(dir);
   const docs = collectDocs(dir);
   const tests = collectTests(dir);
-  const hasDocs = Object.keys(docs).length > 0;
-  const hasTests = Object.keys(tests).length > 0;
-  const payload = { format: hasTests ? 3 : hasDocs ? 2 : 1, toolchain, app, ui_src, ui_public, server };
+  const payload = { format: SOURCE_FORMAT, toolchain, app, ui, server };
   if (!Object.hasOwn(server, 'index.ts')) throw new Fail('server/index.ts がありません');
-  if (hasDocs) payload.docs = docs;
-  if (hasTests) payload.tests = tests;
+  if (Object.keys(docs).length) payload.docs = docs;
+  if (Object.keys(tests).length) payload.tests = tests;
   return payload;
 }
 
@@ -1047,16 +983,115 @@ function buildErrorHelp(e) {
   }
 }
 
-function assertRealSourceDirs(dir) {
-  for (const rel of ['ui', 'ui/src', 'ui/public']) {
-    const st = lstatSync(join(dir, rel), { throwIfNoEntry: false });
-    if (!st?.isDirectory()) {
-      throw new Fail(`${rel} は実際のフォルダである必要があります（リンクは使えません）: ${dir}`);
-    }
+/** Writes a source as its next owner gets it: what was sent, with the SDK this plugin carries. */
+function writeSource(dir, archive) {
+  const docsEntries = archive.docs === undefined ? [] : (
+    archive.docs && typeof archive.docs === 'object' && !Array.isArray(archive.docs)
+      ? Object.entries(archive.docs)
+      : null
+  );
+  if (docsEntries === null) throw new Fail('ソースアーカイブの docs 形式が不正です');
+  const testEntries = archive.tests === undefined ? [] : (
+    archive.tests && typeof archive.tests === 'object' && !Array.isArray(archive.tests)
+      ? Object.entries(archive.tests)
+      : null
+  );
+  if (testEntries === null) throw new Fail('ソースアーカイブの tests 形式が不正です');
+  const writeSafe = (base, rel, content) => {
+    if (!isSafeRelPath(rel)) throw new Fail(`アーカイブに不正なパスがあります: ${rel}`);
+    const dest = resolve(base, rel);
+    if (!dest.startsWith(resolve(base) + sep)) throw new Fail(`アーカイブに不正なパスがあります: ${rel}`);
+    mkdirSync(dirname(dest), { recursive: true });
+    writeFileSync(dest, content);
+  };
+  if (typeof archive.server?.['index.ts'] !== 'string') throw new Fail('server/index.ts が見つかりません');
+  writeSafe(dir, 'app.json', archive.app);
+  for (const [rel, b64] of Object.entries(archive.ui || {})) {
+    if (typeof b64 !== 'string' || rel.split('/').includes('node_modules')) throw new Fail(`アーカイブに不正なパスがあります: ${rel}`);
+    writeSafe(join(dir, 'ui'), rel, Buffer.from(b64, 'base64'));
   }
-  const srv = lstatSync(join(dir, 'server'), { throwIfNoEntry: false });
-  if (srv && !srv.isDirectory()) {
-    throw new Fail(`server は実際のフォルダである必要があります（リンクは使えません）: ${dir}`);
+  for (const [rel, text] of Object.entries(archive.server || {})) {
+    writeSafe(join(dir, 'server'), rel, text);
+  }
+  const seenDocLower = new Set();
+  for (const [rel, text] of docsEntries) {
+    if (typeof text !== 'string' || text.includes('\0') || !rel.endsWith('.md') || rel.length > MAX_DOC_PATH_LEN) {
+      throw new Fail(`アーカイブに不正なドキュメントがあります: ${rel}`);
+    }
+    const lower = rel.toLowerCase();
+    if (seenDocLower.has(lower)) throw new Fail(`アーカイブに重複するドキュメントパスがあります: ${rel}`);
+    seenDocLower.add(lower);
+    writeSafe(join(dir, 'docs'), rel, text);
+  }
+  const seenTestLower = new Set();
+  for (const [name, text] of testEntries) {
+    if (typeof text !== 'string' || text.includes('\0') || !TEST_NAME_RE.test(name) || name.includes('..') || name.length > 120) {
+      throw new Fail(`アーカイブに不正なテストがあります: ${name}`);
+    }
+    const lower = name.toLowerCase();
+    if (seenTestLower.has(lower)) throw new Fail(`アーカイブに大文字と小文字だけが違うテストがあります: ${name}`);
+    seenTestLower.add(lower);
+    writeSafe(join(dir, 'tests'), name, text);
+  }
+  cpSync(join(SKILL, 'assets', 'sdk'), join(dir, 'ui', 'vendor', 'appbase-sdk'), { recursive: true });
+}
+// Without the packages' install scripts: this ui/ may be another person's.
+function installUi(dir, env) {
+  if (existsSync(join(dir, 'ui', 'package-lock.json'))) npm(join(dir, 'ui'), ['ci', '--ignore-scripts', '--no-audit', '--no-fund'], env);
+}
+/** An environment whose commands are Node, npm and the system's own. Packages installed globally
+ * sit beside Node, so its folder cannot be on the PATH: `bin` gets links to these alone. */
+function plainEnv(tmp) {
+  // npm adds every ancestor's node_modules/.bin to PATH, and Node resolves
+  // packages there too. Check the real path before even asking npm for its CLI.
+  for (let parent = dirname(tmp); ; parent = dirname(parent)) {
+    if (existsSync(join(parent, 'node_modules'))) {
+      throw new Fail('一時フォルダの上位に node_modules があり、アプリに未登録の部品を使うおそれがあるため、公開しませんでした。TMPDIR をアプリやほかの npm プロジェクトの外に設定してください');
+    }
+    if (parent === dirname(parent)) break;
+  }
+  const bin = join(tmp, 'bin');
+  const cli = execFileSync('npm', ['exec', '-c', 'node -p process.env.npm_execpath'], { cwd: tmp, encoding: 'utf8' }).trim();
+  mkdirSync(bin);
+  symlinkSync(process.execPath, join(bin, 'node'));
+  symlinkSync(cli, join(bin, 'npm'));
+  symlinkSync(join(dirname(cli), 'npx-cli.js'), join(bin, 'npx'));
+  const install = { ...process.env, PATH: [bin, '/usr/bin', '/bin', '/usr/sbin', '/sbin'].join(':') };
+  delete install.NODE_PATH;
+  // npx and npm exec search the global prefix independently of PATH. Only npm ci
+  // may use the author's cache and fetch packages. npm reads config keys in any case.
+  const build = { ...install };
+  for (const key of Object.keys(install)) {
+    if (/^npm_config_prefix$/i.test(key)) delete install[key];
+    if (/^npm_config_(prefix|cache|offline|yes)$/i.test(key)) delete build[key];
+  }
+  install.npm_config_prefix = build.npm_config_prefix = tmp;
+  build.npm_config_cache = join(tmp, 'cache');
+  build.npm_config_offline = 'true';
+  build.npm_config_yes = 'false';
+  return { install, build };
+}
+/** The screens as the source that is sent builds them, in an empty folder like the one `pull`
+ * makes: what only this machine has is not published, and the next owner can build them again. */
+function screensOf(source, options) {
+  const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'appbase-build-')));
+  const dir = join(tmp, 'app');
+  try {
+    const { install, build } = plainEnv(tmp);
+    writeSource(dir, source);
+    writeAppBaseConfig(dir, source.toolchain);
+    try {
+      installUi(dir, install);
+      buildUi(dir, { ...options, env: build });
+    } catch (e) {
+      if (e instanceof Fail) throw e;
+      throw new Fail('送る内容だけでは画面をビルドできなかったため、公開しませんでした。上のエラーを直してください。手元では通るときは、ui/node_modules に直接入れた部品、この PC に別に入れたコマンド（npm install -g など）、アプリのフォルダの外や名前が . で始まるファイル、package-lock.json の更新漏れ、導入時の処理（install scripts）が要る部品に頼っていないかを確かめます');
+    }
+    appDir(dir, { dist: true });
+    requireIcon(dir);
+    return distFiles(dir);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
   }
 }
 
@@ -1079,7 +1114,9 @@ async function pull(appArg, outArg, flags) {
   if (!data || typeof data.url !== 'string' || !/^[0-9a-f]{64}$/.test(data.source_id || '') || !TOOLCHAIN_RE.test(data.toolchain || '')) {
     throw new Fail('ソース取得の応答が正しくありません');
   }
-  const tcDir = toolchainAssetDir(data.toolchain);
+  if (data.toolchain !== DEFAULT_TOOLCHAIN) {
+    throw new Fail(`このプラグインはツールチェーン ${data.toolchain} に対応していません。プラグインを更新してください`);
+  }
   let res;
   try {
     res = await fetch(data.url, { method: 'GET', redirect: 'error' });
@@ -1100,88 +1137,29 @@ async function pull(appArg, outArg, flags) {
   }
   let archive;
   try { archive = JSON.parse(plain.toString('utf8')); } catch { throw new Fail('ソースアーカイブの JSON が壊れています'); }
-  if (![1, 2, 3].includes(archive.format) || archive.toolchain !== data.toolchain) {
+  if ([1, 2, 3].includes(archive.format)) {
+    throw new Fail('このバージョンは古い形式で保存されています。プラグイン 0.26.0 で取得し、ui/package.json の scripts に build があることを確かめてから、今のプラグインで公開し直してください');
+  }
+  if (archive.format !== SOURCE_FORMAT || archive.toolchain !== data.toolchain) {
     throw new Fail('ソースアーカイブの形式またはツールチェーンがこのプラグインと一致しません。プラグインを更新してからやり直してください');
-  }
-  const docsEntries = archive.docs === undefined ? [] : (
-    archive.docs && typeof archive.docs === 'object' && !Array.isArray(archive.docs)
-      ? Object.entries(archive.docs)
-      : null
-  );
-  if (docsEntries === null) throw new Fail('ソースアーカイブの docs 形式が不正です');
-  if (archive.format === 1 && docsEntries.length > 0) {
-    throw new Fail('ソースアーカイブの形式とドキュメント内容が一致しません（format=1 に docs が含まれています）');
-  }
-  if (archive.format === 2 && docsEntries.length === 0) {
-    throw new Fail('ソースアーカイブの形式とドキュメント内容が一致しません（format=2 に docs がありません）');
-  }
-  const testEntries = archive.tests === undefined ? [] : (
-    archive.tests && typeof archive.tests === 'object' && !Array.isArray(archive.tests)
-      ? Object.entries(archive.tests)
-      : null
-  );
-  if (testEntries === null) throw new Fail('ソースアーカイブの tests 形式が不正です');
-  if ((archive.format === 3) !== (testEntries.length > 0)) {
-    throw new Fail(`ソースアーカイブの形式とテストの内容が一致しません（format=${archive.format}）`);
   }
 
   const assets = join(SKILL, 'assets');
   mkdirSync(dirname(dir), { recursive: true });
   const tmp = mkdtempSync(join(dirname(dir), `.${appArg}.pull-`));
-  const writeSafe = (base, rel, content) => {
-    if (!isSafeRelPath(rel)) throw new Fail(`アーカイブに不正なパスがあります: ${rel}`);
-    const dest = resolve(base, rel);
-    if (!dest.startsWith(resolve(base) + sep)) throw new Fail(`アーカイブに不正なパスがあります: ${rel}`);
-    mkdirSync(dirname(dest), { recursive: true });
-    writeFileSync(dest, content);
-  };
   try {
     if (typeof archive.app !== 'string' || readAppId(archive.app) !== appArg) throw new Fail('アプリ ID が一致しません');
-    if (typeof archive.server?.['index.ts'] !== 'string') throw new Fail('server/index.ts が見つかりません');
-    writeSafe(tmp, 'app.json', archive.app);
-    for (const [rel, text] of Object.entries(archive.ui_src || {})) {
-      writeSafe(join(tmp, 'ui', 'src'), rel, text);
-    }
-    for (const [rel, b64] of Object.entries(archive.ui_public || {})) {
-      writeSafe(join(tmp, 'ui', 'public'), rel, Buffer.from(b64, 'base64'));
-    }
-    for (const [rel, text] of Object.entries(archive.server || {})) {
-      writeSafe(join(tmp, 'server'), rel, text);
-    }
-    const seenDocLower = new Set();
-    for (const [rel, text] of docsEntries) {
-      if (typeof text !== 'string' || text.includes('\0') || !rel.endsWith('.md') || rel.length > MAX_DOC_PATH_LEN) {
-        throw new Fail(`アーカイブに不正なドキュメントがあります: ${rel}`);
-      }
-      const lower = rel.toLowerCase();
-      if (seenDocLower.has(lower)) throw new Fail(`アーカイブに重複するドキュメントパスがあります: ${rel}`);
-      seenDocLower.add(lower);
-      writeSafe(join(tmp, 'docs'), rel, text);
-    }
-    const seenTestLower = new Set();
-    for (const [name, text] of testEntries) {
-      if (typeof text !== 'string' || text.includes('\0') || !TEST_NAME_RE.test(name) || name.includes('..') || name.length > 120) {
-        throw new Fail(`アーカイブに不正なテストがあります: ${name}`);
-      }
-      const lower = name.toLowerCase();
-      if (seenTestLower.has(lower)) throw new Fail(`アーカイブに大文字と小文字だけが違うテストがあります: ${name}`);
-      seenTestLower.add(lower);
-      writeSafe(join(tmp, 'tests'), name, text);
-    }
-    cpSync(join(tcDir, 'ui'), join(tmp, 'ui'), { recursive: true });
-    cpSync(join(tcDir, 'sdk'), join(tmp, 'ui', 'vendor', 'appbase-sdk'), { recursive: true });
-    if (!existsSync(join(tmp, 'server', 'tsconfig.json')) && existsSync(join(tcDir, 'server', 'tsconfig.json'))) {
-      cpSync(join(tcDir, 'server', 'tsconfig.json'), join(tmp, 'server', 'tsconfig.json'));
-    }
-    writeAppBaseConfig(tmp, data.toolchain);
+    writeSource(tmp, archive);
+    writeAppBaseConfig(tmp, data.toolchain, { unreviewed: true });
     const reference = readFileSync(join(assets, 'server-README.md'), 'utf8');
     cpSync(join(assets, 'server-reference'), join(tmp, 'reference'), { recursive: true });
     const appName = readSettings(archive.app).name || appArg;
     const tplAgents = readFileSync(join(assets, 'template', 'AGENTS.md'), 'utf8')
-      .replace(/__(APP_ID|APP_NAME|SDK_DIR|SERVER_REFERENCE)__/g, (_, key) => ({
+      .replace(/__(APP_ID|APP_NAME|SDK_DIR|SCREEN_RULES|SERVER_REFERENCE)__/g, (_, key) => ({
         APP_ID: appArg,
         APP_NAME: appName,
         SDK_DIR: 'vendor/appbase-sdk',
+        SCREEN_RULES,
         SERVER_REFERENCE: reference,
       })[key]);
     writeFileSync(join(tmp, 'AGENTS.md'), tplAgents);
@@ -1191,7 +1169,7 @@ async function pull(appArg, outArg, flags) {
     if (existsSync(join(assets, 'template', '.gitignore'))) {
       cpSync(join(assets, 'template', '.gitignore'), join(tmp, '.gitignore'));
     }
-    if (!flags['no-install']) npm(join(tmp, 'ui'), ['install', '--no-audit', '--no-fund']);
+    if (!flags['no-install']) installUi(tmp);
     execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: tmp });
     execFileSync('git', ['add', '-A'], { cwd: tmp });
     let identity = [];
@@ -1202,77 +1180,34 @@ async function pull(appArg, outArg, flags) {
     rmSync(tmp, { recursive: true, force: true });
     throw e;
   }
-  say(`取得しました: ${dir}（${appArg} ${env === 'prod' ? '本番' : 'ステージング'} バージョン ${data.version}、toolchain: ${data.toolchain}）`);
+  say(`取得しました: ${dir}（${appArg} ${env === 'prod' ? '本番' : 'ステージング'} バージョン ${data.version}）`, '次: ui/package.json の scripts と依存、ビルドの設定を読み、問題がなければ appbase.mjs trust-build <フォルダ> を実行してください。それまで check・stage・dev は画面をビルドしません。');
 }
 
 async function stage(dirArg, flags) {
   const dir = appDir(dirArg);
-  const cfg = readAppBaseConfig(dir);
+  const cfg = readAppBaseConfig(dir) || { toolchain: DEFAULT_TOOLCHAIN };
   const site = currentSite(flags);
   const token = tokenFor(site);
   const notes = flags.notes || undefined;
 
-  if (cfg) {
-    assertRealSourceDirs(dir);
-    const app = appId(dir);
-    requireIcon(dir, { dist: false });
-    if (!flags['no-typecheck'] && !flags['no-build']) npm(join(dir, 'ui'), ['run', 'typecheck']);
-    const payload = collectSourceUpload(dir, cfg.toolchain);
-    markTests(dir, cfg, payload.tests || {});
-    const bytes = Buffer.from(JSON.stringify(payload));
-    if (bytes.length > MAX_BUNDLE) throw new Fail('ソースアップロードが大きすぎます（16 MiB まで）');
-    const digest = sha256(bytes);
-    const { data: upload } = await call(site, 'POST', '/uploads', { app, size: bytes.length, sha256: digest }, { token });
-    const headers = { ...upload.headers };
-    delete headers['content-length'];
-    let put;
-    try {
-      put = await fetch(upload.url, { method: upload.method || 'PUT', headers, body: bytes, redirect: 'error' });
-    } catch (e) {
-      throw new Fail(`アップロードに失敗しました（${e.cause?.code || e.message}）`);
-    }
-    if (!put.ok) throw new Fail(`アップロードに失敗しました（HTTP ${put.status}）。もう一度 stage してください`);
-    let built;
-    try {
-      ({ data: built } = await call(site, 'POST', `/apps/${app}/builds`, { upload_id: upload.upload_id }, { token }));
-    } catch (e) {
-      if (unknown(e)) {
-        throw new Fail(`クラウドビルドの結果がわかりませんでした（${e.message}）。公開中の環境は変わっていないため、もう一度 stage を実行してください`);
-      }
-      throw e;
-    }
-    for (const w of built.warnings || []) say(`注意: ${formatWarning(w)}`);
-    printDocCheck(built.doc_check);
-    if (built.tests?.state === 'running') say('テストをクラウドで実行中です。status で結果を確かめてください。');
-    else if (built.tests?.state === 'not_run') say(`テストはまだクラウドで流せません（${built.tests.reason || '-'}）。本番へ出す前に appbase.mjs rerun-tests ${app} で流し直してください。`);
-    try {
-      const { data } = await call(site, 'POST', `/apps/${app}/stage`, { candidate_id: built.candidate_id, notes }, { token });
-      published(data);
-    } catch (e) {
-      if (!unknown(e)) throw e;
-      await afterUnknown(site, token, app, e, 'stage');
-    }
-    return;
+  const app = appId(dir);
+  iconPath(dir);
+  if (!flags['no-build']) trustedBuild(dir);
+  // Files the author keeps in ui/dist (no ui/package.json) are sent as they are.
+  const builds = !flags['no-build'] && existsSync(join(dir, 'ui', 'package.json'));
+  if (!builds) {
+    appDir(dirArg, { dist: true });
+    requireIcon(dir);
   }
-
-
-  // Package a local build when the project manages its own npm dependencies.
-  if (Object.keys(collectTests(dir)).length) {
-    throw new Fail('テスト付きの公開には appbase.json でクラウドビルドの設定を指定してください');
-  }
-  if (!flags['no-build']) npm(join(dir, 'ui'), ['run', 'check']);
-  const builtDir = appDir(dirArg, { dist: true });
-  const app = appId(builtDir);
-  requireIcon(builtDir, { dist: true });
-  const serverInputs = [];
-  const source = { app: settingsText(builtDir), files: distFiles(builtDir), server: bundleServer(builtDir, serverInputs) };
-  source.packages = buildPackages(builtDir, serverInputs);
-  const bytes = Buffer.from(JSON.stringify(source));
-  if (bytes.length > MAX_BUNDLE) throw new Fail('ビルドが大きすぎます（16 MiB まで）');
+  const source = collectSource(dir, cfg.toolchain);
+  markTests(dir, cfg, source.tests || {});
+  const payload = { ...source, ui_dist: builds ? screensOf(source, { typecheck: !flags['no-typecheck'] }) : distFiles(dir) };
+  const bytes = Buffer.from(JSON.stringify(payload));
+  if (bytes.length > MAX_BUNDLE) throw new Fail('ソースアップロードが大きすぎます（16 MiB まで）');
   const digest = sha256(bytes);
   const { data: upload } = await call(site, 'POST', '/uploads', { app, size: bytes.length, sha256: digest }, { token });
   const headers = { ...upload.headers };
-  delete headers['content-length']; // fetch sets the exact length of the body itself
+  delete headers['content-length'];
   let put;
   try {
     put = await fetch(upload.url, { method: upload.method || 'PUT', headers, body: bytes, redirect: 'error' });
@@ -1280,8 +1215,21 @@ async function stage(dirArg, flags) {
     throw new Fail(`アップロードに失敗しました（${e.cause?.code || e.message}）`);
   }
   if (!put.ok) throw new Fail(`アップロードに失敗しました（HTTP ${put.status}）。もう一度 stage してください`);
+  let built;
   try {
-    const { data } = await call(site, 'POST', `/apps/${app}/stage`, { upload_id: upload.upload_id, notes }, { token });
+    ({ data: built } = await call(site, 'POST', `/apps/${app}/builds`, { upload_id: upload.upload_id }, { token }));
+  } catch (e) {
+    if (unknown(e)) {
+      throw new Fail(`クラウドビルドの結果がわかりませんでした（${e.message}）。公開中の環境は変わっていないため、もう一度 stage を実行してください`);
+    }
+    throw e;
+  }
+  for (const w of built.warnings || []) say(`注意: ${formatWarning(w)}`);
+  printDocCheck(built.doc_check);
+  if (built.tests?.state === 'running') say('テストをクラウドで実行中です。status で結果を確かめてください。');
+  else if (built.tests?.state === 'not_run') say(`テストはまだクラウドで流せません（${built.tests.reason || '-'}）。本番へ出す前に appbase.mjs rerun-tests ${app} で流し直してください。`);
+  try {
+    const { data } = await call(site, 'POST', `/apps/${app}/stage`, { candidate_id: built.candidate_id, notes }, { token });
     published(data);
   } catch (e) {
     if (!unknown(e)) throw e;
@@ -2007,6 +1955,7 @@ async function main() {
     }
     case 'new': return create(args[0], flags);
     case 'pull': return pull(args[0], args[1], flags);
+    case 'trust-build': return trustBuild(args[0]);
     case 'check': return check(args[0], flags);
     case 'test': process.exitCode = await runTests(args[0]); return;
     case 'dev': process.exitCode = await dev(args[0], flags); return;
@@ -2037,7 +1986,7 @@ async function main() {
     case 'cancel':
       return production(command, args[0], flags);
     default:
-      say(readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 42).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
+      say(readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 43).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
       if (command && command !== 'help') process.exitCode = 2;
   }
 }

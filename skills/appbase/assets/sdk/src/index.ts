@@ -234,7 +234,7 @@ function reconnect(loginUrl: string): Promise<string | undefined> {
   return reconnecting;
 }
 
-async function request<T>(method: string, path: string, body?: unknown, operatorLogin?: "login"): Promise<T> {
+async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   watchActivity();
   const url = new URL(`api/${path}`, base());
   // Serialized once so every retry sends exactly the same bytes.
@@ -267,9 +267,8 @@ async function request<T>(method: string, path: string, body?: unknown, operator
     }
     if (res.status === 401) {
       // The engine sets the document base to the declared screen entry.
-      const next = operatorLogin ? location.pathname + location.search : new URL(document.baseURI).pathname;
-      const loginPath = operatorLogin ?? "api/login";
-      const loginUrl = new URL(`${loginPath}?next=${encodeURIComponent(next)}`, base()).toString();
+      const next = new URL(document.baseURI).pathname;
+      const loginUrl = new URL(`api/login?next=${encodeURIComponent(next)}`, base()).toString();
       const unauthenticated = new AppBaseError("ログインが必要です", 401, "unauthenticated", []);
       if (reconnected) throw unauthenticated;
       // No window to sign in with: the page moves to the sign-in as before.
@@ -389,56 +388,6 @@ export function createClient(): Client {
   };
 }
 
-/** Server-authorized platform reads. Exporting this client never grants a capability. */
-export interface OperatorEnvironment {
-  app: string; env: string;
-  state: "active" | "maintenance" | "unpublished" | "unknown";
-  records: number | null; members: number | null;
-  requests: number | null; compute_mb_ms: number | null;
-}
-export interface OperatorMetric {
-  key: string; label: string; unit: string; value: number | null;
-  failed: boolean; snapshot: boolean; series: [number, number][];
-}
-export interface OperatorCatalogPage {
-  catalog_id: string;
-  apps: { id: string; envs: string[] }[];
-  total: number;
-  next_cursor: string | null;
-}
-export interface OperatorPageQuery {
-  /** A registered cell ID, never a function ARN. */
-  cell: string;
-  cursor?: string;
-  prefix?: string;
-}
-export type OperatorTotals = Record<"requests" | "compute_mb_ms", { complete_total: number | null; known_subtotal: number | null }>;
-export interface OperatorReport {
-  registry_revision: string;
-  window: { start: number; end: number; period: number };
-  registered_cells: number; complete_cells: number;
-  companies: {
-    cell_id: string; tenant: string; name: string;
-    /** Legacy complete inventory. Catalog replies carry only result.page.apps. */
-    registered_apps: { id: string; envs: string[] }[];
-    registered_app_count?: number;
-    registered_environment_count?: number;
-    status: "complete" | "partial" | "not_started" | "failed" | "timeout" | "contract_mismatch" | "oversized" | "unsupported_contract";
-    result: null | {
-      observed_at: number; users: number | null;
-      environments: OperatorEnvironment[]; missing: string[];
-      page?: OperatorCatalogPage;
-      /** Whole-cell totals, independent of the displayed page. */
-      totals?: OperatorTotals;
-      infrastructure: null | {
-        groups: { id: string; title: string; kind: string; limit: number | null; metrics: OperatorMetric[] }[];
-        alarms: null | { name: string; state: string; since: number }[];
-        missing: string[]; snapshot_end: number;
-      };
-    };
-  }[];
-  totals: OperatorTotals;
-}
 /** The most rows `toCsv` writes, as many as `findAll` reads by default. */
 export const MAX_CSV_ROWS = 10000;
 
@@ -497,23 +446,4 @@ export function downloadCsv(name: string, text: string): void {
   a.download = name;
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 0);
-}
-
-export function createOperatorClient() {
-  const read = (path: string, range: "1h" | "24h" | "7d", page?: OperatorPageQuery) => {
-    const query = new URLSearchParams({ range });
-    if (page) {
-      query.set("cell", page.cell);
-      if (page.cursor !== undefined) query.set("cursor", page.cursor);
-      if (page.prefix !== undefined) query.set("prefix", page.prefix);
-    }
-    return request<OperatorReport>("GET", `${path}?${query}`, undefined, "login");
-  };
-  return {
-    me: () => request<{ user_id: string }>("GET", "me", undefined, "login").then((me) => remember(me, me.user_id)),
-    overview: (range: "1h" | "24h" | "7d" = "24h", page?: OperatorPageQuery) => read("overview", range, page),
-    tenants: (range: "1h" | "24h" | "7d" = "24h", page?: OperatorPageQuery) => read("tenants", range, page),
-    usage: (range: "1h" | "24h" | "7d" = "24h", page?: OperatorPageQuery) => read("usage", range, page),
-    infrastructure: (range: "1h" | "24h" | "7d" = "24h", page?: OperatorPageQuery) => read("infrastructure", range, page),
-  };
 }

@@ -1,6 +1,7 @@
+// Builds each screen of app.json into dist/. Any other tool may take its place: publishing
+// needs only `npm run build` to write dist/ with every screen's index.html.
 import { build } from "esbuild";
-import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { cpSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 
 function readScreens() {
   const { screens } = JSON.parse(readFileSync("../app.json", "utf8"));
@@ -16,14 +17,11 @@ mkdirSync("dist", { recursive: true });
 cpSync("public", "dist", { recursive: true });
 
 const screens = readScreens();
-const inputs = {};
-const outputs = {};
 for (let i = 0; i < screens.length; i++) {
   const id = screens[i];
-  const entry = i === 0 ? "src/main.tsx" : `src/${id}/main.tsx`;
+  const entry = i === 0 ? "src/main.ts" : `src/${id}/main.ts`;
   const outfile = i === 0 ? "dist/app.js" : `dist/${id}/app.js`;
-  mkdirSync(dirname(outfile), { recursive: true });
-  const result = await build({
+  await build({
     entryPoints: [entry],
     bundle: true,
     minify: true,
@@ -31,10 +29,5 @@ for (let i = 0; i < screens.length; i++) {
     target: "es2022",
     outfile,
     logLevel: "warning",
-    metafile: true,
   });
-  Object.assign(inputs, result.metafile?.inputs || {});
-  Object.assign(outputs, result.metafile?.outputs || {});
 }
-// What the build took in: publishing checks only these packages for known vulnerabilities.
-writeFileSync(".build-meta.json", JSON.stringify({ inputs, outputs }));

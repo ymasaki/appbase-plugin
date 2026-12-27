@@ -1,6 +1,6 @@
 # AppBase plugin for Claude Code, Codex and Antigravity
 
-Claude Code / Codex / Antigravity に「AppBase で〇〇のアプリを作って」と頼むと、AppBase のアプリ（TypeScript のサーバー関数と React の画面）を作り、
+Claude Code / Codex / Antigravity に「AppBase で〇〇のアプリを作って」と頼むと、AppBase のアプリ（TypeScript のサーバー関数と画面。画面の部品は React・Vue・なしなど自由）を作り、
 AppBase のクラウドへステージング → 本番 → 戻すまで公開できるようにするプラグインです。
 Mac アプリは要りません。公開は AppBase クラウドの公開 API（[API 仕様](skills/appbase/references/api.md)）を通ります。
 
