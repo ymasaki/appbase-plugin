@@ -750,7 +750,7 @@ async function request(dirArg, flags) {
   for (const id of allowed) say(`${id}: 許可されています（申請は要りません）`);
   for (const r of requests) say(`${r.connection}: ${REQUEST_STATES[r.state] || r.state}（申請 ${r.id}）`);
   if (!allowed.length && !requests.length) say('外部の接続はありません。申請は要りません。');
-  if (requests.some((r) => r.state === 'pending')) say('', 'テナントの管理者が組織ページの「外部アクセス」で承認すると公開できます。承認の後に、もう一度 stage してください。');
+  if (requests.some((r) => r.state === 'pending')) say('', 'テナントの管理者が管理画面の「管理」→「外部への接続」で承認すると公開できます。承認の後に、もう一度 stage してください。');
 }
 
 // A new app where the company has its administrators approve each one (docs: setup.md 2).
@@ -824,7 +824,7 @@ async function expose(app, flags) {
   if (flags.file) {
     const body = exposureRequest(flags.file, flags.env);
     const { data } = await call(site, 'POST', `/apps/${app}/api-exposures`, body, { token });
-    say(`申請しました（申請 ${data.id}）。テナントの管理者が管理画面の組織ページ「外からの読み取り」で許可すると、メンバーが自分のアクセストークンで外から読めます。`);
+    say(`申請しました（申請 ${data.id}）。テナントの管理者が管理画面の「管理」→「外部からの読み取り」で許可すると、メンバーが自分のアクセストークンで外から読めます。`);
     describeExposure(data.description, false);
     return;
   }

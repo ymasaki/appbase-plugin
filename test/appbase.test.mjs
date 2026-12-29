@@ -713,7 +713,7 @@ test('login, create, check, stage, production confirmation and an unknown result
     const requested = await cli('request', app);
     assert.match(requested.stdout, /chat: 許可されています/);
     assert.match(requested.stdout, /weather: 申請中（申請 req-1）/);
-    assert.match(requested.stdout, /組織ページの「外部アクセス」で承認/);
+    assert.match(requested.stdout, /「管理」→「外部への接続」で承認/);
     assert.deepEqual(Object.keys(state.requested), ['app']);
     assert.equal(JSON.parse(state.requested.app).id,'demo_app');
     const beforeInvalid=state.staged.length;
@@ -770,7 +770,7 @@ test('login, create, check, stage, production confirmation and an unknown result
     assert.equal(state.seen.length, sentBefore, 'nothing is sent for a malformed request');
     const exposed = (await cli('expose', 'demo_app', '--env', 'staging', '--file', reqFile)).stdout;
     assert.match(exposed, /申請しました（申請 exp-1）/);
-    assert.match(exposed, /組織ページ「外からの読み取り」/);
+    assert.match(exposed, /「管理」→「外部からの読み取り」/);
     assert.match(exposed, /申請を取得/);
     assert.deepEqual(state.exposed, { description: '経費の一覧', reads: [{ function: 'expense', description: '申請を取得' }], env: 'staging' });
     await fails(['expose', 'demo_app', '--env', 'prod', '--file', reqFile], /いま動いている版がありません/);
