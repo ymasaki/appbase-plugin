@@ -83,19 +83,48 @@ function base(): URL {
 const RETRY_WINDOW_MS = 30_000;
 const RETRY_MAX_WAIT_MS = 4_000;
 
-// Actions may have committed earlier transactions even when a later step failed.
-// Never replay one after a transport error, a release switch or a sign-in.
-function retryDelay(method: string, status: number, json: { error?: unknown; reason?: unknown } | undefined, retryAfter: string | null | undefined, attempt: number): number | undefined {
-  const code = json?.error;
-  if (method !== "GET") return undefined;
-  const safe = (status === 503 && code === "publishing") ||
-    (status === 429 && code === "concurrency_limited") ||
-    (status === 503 && (code === "control_unavailable" || json === undefined)) ||
-    status === 502 || status === 504;
-  if (!safe) return undefined;
-  if (retryAfter && /^\d+$/.test(retryAfter.trim())) return Math.min(Number(retryAfter) * 1000, RETRY_MAX_WAIT_MS);
+interface ErrorResponse {
+  error?: string;
+  message?: string;
+  details?: string[];
+  request_id?: unknown;
+  requestId?: unknown;
+  retryable?: unknown;
+}
+
+function transientResponse(status: number, json?: ErrorResponse): boolean {
+  return status === 502 || status === 504 ||
+    (status === 429 && json?.error === "concurrency_limited") ||
+    (status === 503 && (json === undefined || json?.error === "publishing" || json?.error === "control_unavailable"));
+}
+
+// Monotonic where there is one: a changed wall clock must not stretch the window.
+const clock = () => globalThis.performance?.now?.() ?? Date.now();
+
+async function waitForRetry(started: number, attempt: number, retryAfter?: string | null): Promise<boolean> {
   // Jitter keeps many clients from returning at the same moment.
-  return Math.min(Math.round(500 * 2 ** attempt * (1 + Math.random() * 0.25)), RETRY_MAX_WAIT_MS);
+  const requested = retryAfter && /^\d+$/.test(retryAfter.trim())
+    ? Number(retryAfter) * 1000
+    : Math.round(500 * 2 ** attempt * (1 + Math.random() * 0.25));
+  const delay = Math.min(requested, RETRY_MAX_WAIT_MS);
+  if (clock() - started + delay > RETRY_WINDOW_MS) return false;
+  await new Promise<void>((resolve) => setTimeout(resolve, delay));
+  // A suspended tab can wake long after its timer.
+  return clock() - started <= RETRY_WINDOW_MS;
+}
+
+function responseFailure(res: Response, json: ErrorResponse = {}) {
+  // A connection's own send limits (#128) are the app's answer to show.
+  const code = json.error ?? (res.status === 429 ? "rate_limited" : "error");
+  const resourceFailure = (res.status === 429 && code !== "daily_limit" && code !== "send_limit") ||
+    (res.status === 503 && ["query_timeout", "control_unavailable", "publishing"].includes(code));
+  const error = new AppBaseError(
+    json.message ?? (resourceFailure ? "処理が混み合っています。時間をおいて再試行してください" : res.statusText),
+    res.status, code, json.details ?? [],
+    typeof json.request_id === "string" ? json.request_id : typeof json.requestId === "string" ? json.requestId : undefined,
+    typeof json.retryable === "boolean" ? json.retryable : undefined,
+  );
+  return { error, resourceFailure };
 }
 
 // --- When the session ends (docs/design/native-login/session-lifetime.md, #319) ------------------------------
@@ -234,82 +263,62 @@ function reconnect(loginUrl: string): Promise<string | undefined> {
   return reconnecting;
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function signInAgain(reconnected: boolean): Promise<void> {
+  const unauthenticated = new AppBaseError("ログインが必要です", 401, "unauthenticated", []);
+  if (reconnected) throw unauthenticated;
+  // The engine sets the document base to the declared screen entry.
+  const next = new URL(document.baseURI).pathname;
+  const loginUrl = new URL(`api/login?next=${encodeURIComponent(next)}`, base()).toString();
+  if (typeof window === "undefined" || typeof window.open !== "function") {
+    location.href = loginUrl;
+    throw unauthenticated;
+  }
+  const before = knownUser;
+  const user = await reconnect(loginUrl);
+  if (user === undefined) throw unauthenticated;
+  if (before !== undefined && user !== "" && user !== before) {
+    location.reload();
+    throw new AppBaseError("別の人でログインしました", 401, "reauthenticated", []);
+  }
+  if (user !== "") knownUser = user;
+}
+
+// A write may have committed even after a transport error or release switch. Another tab
+// may also change the signed-in user. Only a read can be repeated without the person.
+async function request<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
   watchActivity();
   const url = new URL(`api/${path}`, base());
-  // Serialized once so every retry sends exactly the same bytes.
   const init: RequestInit = {
     method,
     credentials: "same-origin",
-    headers: { ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
+    headers: body === undefined ? {} : { "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
   };
-  // Monotonic where there is one: a changed wall clock must not stretch the window.
-  const clock = () => globalThis.performance?.now?.() ?? Date.now();
   const started = clock();
   const reading = method === "GET";
-  // Gives up when the next attempt would start after the window, instead of waiting for nothing.
-  const wait = async (delay: number | undefined): Promise<boolean> => {
-    if (delay === undefined || clock() - started + delay > RETRY_WINDOW_MS) return false;
-    await new Promise<void>((resolve) => setTimeout(resolve, delay));
-    // A suspended tab wakes long after its timer: never send a write that late.
-    return clock() - started <= RETRY_WINDOW_MS;
-  };
   let reconnected = false;
   for (let attempt = 0; ; attempt++) {
     let res: Response;
     try {
       res = await fetch(url, init);
     } catch (error) {
-      // A failed connection says nothing about whether a write ran, so only reads are repeated.
-      if (method === "GET" && await wait(retryDelay(method, 502, undefined, undefined, attempt))) continue;
+      if (reading && await waitForRetry(started, attempt)) continue;
       throw error;
     }
     if (res.status === 401) {
-      // The engine sets the document base to the declared screen entry.
-      const next = new URL(document.baseURI).pathname;
-      const loginUrl = new URL(`api/login?next=${encodeURIComponent(next)}`, base()).toString();
-      const unauthenticated = new AppBaseError("ログインが必要です", 401, "unauthenticated", []);
-      if (reconnected) throw unauthenticated;
-      // No window to sign in with: the page moves to the sign-in as before.
-      if (typeof window === "undefined" || typeof window.open !== "function") {
-        location.href = loginUrl;
-        throw unauthenticated;
-      }
-      const before = knownUser;
-      const user = await reconnect(loginUrl);
-      if (user === undefined) throw unauthenticated;
-      if (before !== undefined && user !== "" && user !== before) {
-        // Someone else signed in: nothing of the earlier person's page is kept or sent.
-        location.reload();
-        throw new AppBaseError("別の人でログインしました", 401, "reauthenticated", []);
-      }
-      if (user !== "") knownUser = user;
-      // A write is never sent again by itself: another tab may have signed someone else in
-      // between this check and the write. What was typed stays; the person sends it again.
+      await signInAgain(reconnected);
       if (!reading) {
         throw new AppBaseError("ログインし直しました。もう一度操作してください", 401, "reauthenticated", []);
       }
       reconnected = true;
       continue;
     }
-    let parsed = true;
-    const json = await res.json().catch(() => { parsed = false; return {}; });
-    if (!res.ok) {
-      if (await wait(retryDelay(method, res.status, parsed ? json : undefined, res.headers?.get("Retry-After"), attempt))) continue;
-      // A connection's own send limits (#128) are the app's answer to show, not the platform being busy.
-      const connectionLimit = ["daily_limit", "send_limit"].includes(json.error);
-      const resourceFailure = (res.status === 429 && !connectionLimit) || (res.status === 503 && ["query_timeout", "control_unavailable", "publishing"].includes(json.error));
-      const error = new AppBaseError(
-        json.message ?? (resourceFailure ? "処理が混み合っています。時間をおいて再試行してください" : res.statusText),
-        res.status, json.error ?? (res.status === 429 ? "rate_limited" : "error"), json.details ?? [],
-        typeof json.request_id === "string" ? json.request_id : typeof json.requestId === "string" ? json.requestId : undefined,
-        typeof json.retryable === "boolean" ? json.retryable : undefined,
-      );
-      if (resourceFailure) showResourceError(error);
-      throw error;
-    }
-    return json as T;
+    if (res.ok) return res.json().catch(() => ({}));
+    const json: ErrorResponse | undefined = await res.json().catch(() => undefined);
+    if (reading && transientResponse(res.status, json) && await waitForRetry(started, attempt, res.headers?.get("Retry-After"))) continue;
+    const { error, resourceFailure } = responseFailure(res, json);
+    if (resourceFailure) showResourceError(error);
+    throw error;
   }
 }
 

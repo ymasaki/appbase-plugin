@@ -24,7 +24,7 @@ node "<skill>/scripts/appbase-kb.mjs" spaces
 # スペース配下の目次一覧（doc_id・パス・タイトル・サイズ・鮮度）
 node "<skill>/scripts/appbase-kb.mjs" tree <space> [--prefix <prefix>] [--limit 50]
 
-# 全文検索（本文・タイトル・パス・要約・タグ）
+# タイトル・パス・要約・タグを検索。接続先が手元のサーバーのときは本文も検索する
 node "<skill>/scripts/appbase-kb.mjs" search --q "<語>" [--space <space>] [--tag <tag>]
 
 # 読み取り（256 KiB 超は自動で範囲 API を連結し SHA-256 を検証）

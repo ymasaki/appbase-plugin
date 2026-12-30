@@ -505,7 +505,9 @@ function create(dirArg, flags) {
     fill('AGENTS.md');
     fill('docs/app.md');
     writeAppBaseConfig(tmp, DEFAULT_TOOLCHAIN);
-    if (!flags['no-install']) npm(join(tmp, 'ui'), ['install', '--no-audit', '--no-fund']);
+    // Without the packages' install scripts: the template names version ranges, so what npm
+    // fetches is decided on the day the app is made. esbuild runs without its script.
+    if (!flags['no-install']) npm(join(tmp, 'ui'), ['install', '--ignore-scripts', '--no-audit', '--no-fund']);
     execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: tmp });
     execFileSync('git', ['add', '-A'], { cwd: tmp });
     // The person's own git identity when there is one; a neutral one otherwise.

@@ -1,9 +1,9 @@
 {
   "platforms": {
     "darwin-arm64": {
-      "url": "https://github.com/ymasaki/appbase-plugin/releases/download/engine-v0.27.1/appbase-engine-darwin-arm64-bc42cd63c8c47e6873c3f4824814e31015531c9a0fed63c0e907970c29de0253.tar.gz",
-      "sha256": "bc42cd63c8c47e6873c3f4824814e31015531c9a0fed63c0e907970c29de0253",
-      "size": 37912831
+      "url": "https://github.com/ymasaki/appbase-plugin/releases/download/engine-v0.27.3/appbase-engine-darwin-arm64-fac01f47999d5ae273ed7edad5ed1e4e9168843b82e037e36251d85f3084ec38.tar.gz",
+      "sha256": "fac01f47999d5ae273ed7edad5ed1e4e9168843b82e037e36251d85f3084ec38",
+      "size": 37998219
     }
   }
 }

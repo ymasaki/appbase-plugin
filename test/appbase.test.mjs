@@ -1566,6 +1566,26 @@ test('app tests: tests/ in check, builds, status, promote, rerun and appbase.jso
   }
 });
 
+test('new installs the template\'s packages without their install scripts', { skip: process.platform === 'win32' }, async () => {
+  const home = mkdtempSync(join(tmpdir(), 'appbase-new-install-'));
+  try {
+    // A stand-in for npm that records its arguments and folder: no registry is asked.
+    const bin = join(home, 'bin');
+    const log = join(home, 'npm.log');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'npm'), `#!/bin/sh\nprintf '%s\\n' "$PWD" "$*" >> "${log}"\n`, { mode: 0o755 });
+    const env = { ...process.env, APPBASE_CONFIG_DIR: join(home, 'config'), PATH: `${bin}:${process.env.PATH}` };
+    await run(process.execPath, [script, 'new', join(home, 'demo'), '--id', 'demo_app', '--name', 'デモ'], { env, cwd: home });
+    const [cwd, args, ...rest] = readFileSync(log, 'utf8').trimEnd().split('\n');
+    assert.deepEqual(rest, [], 'npm runs once');
+    assert.match(cwd, /\/ui$/);
+    assert.deepEqual(args.split(' ').slice(0, 2), ['install', '--ignore-scripts']);
+    assert.ok(existsSync(join(home, 'demo/ui/package.json')));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('knowledge push preserves UTF-8 content, size and digest on both upload paths', async () => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'kb-push-')));
   const requests = [];
