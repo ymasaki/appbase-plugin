@@ -1670,3 +1670,86 @@ test('knowledge push preserves UTF-8 content, size and digest on both upload pat
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('knowledge pull protects drafts modified or created during parallel fetch', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'kb-pull-race-')));
+  const out = join(dir, 'docs');
+  mkdirSync(out, { recursive: true });
+  const aBody = 'remote a\n';
+  const bBody = 'remote b\n';
+  const cOld = 'tracked c v1\n';
+  const cBody = 'remote c v2\n';
+  writeFileSync(join(out, 'c.md'), cOld);
+  writeFileSync(join(out, '.appbase-kb.json'), JSON.stringify({
+    version: 1,
+    files: { 'team/c.md': { doc_id: 'doc-c', space: 'team', path: 'c.md', rev: 1, content_sha256: sha(Buffer.from(cOld)) } },
+  }));
+  const srv = createServer((req, res) => {
+    const reply = (body) => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
+    if (req.url.includes('/tree?')) {
+      return reply({
+        items: [
+          { doc_id: 'doc-a', path: 'a.md', rev: 1, content_sha256: sha(Buffer.from(aBody)) },
+          { doc_id: 'doc-b', path: 'b.md', rev: 1, content_sha256: sha(Buffer.from(bBody)) },
+          { doc_id: 'doc-c', path: 'c.md', rev: 2, content_sha256: sha(Buffer.from(cBody)) },
+        ],
+      });
+    }
+    if (req.url.includes('/a.md')) {
+      return reply({ doc: { doc_id: 'doc-a', path: 'a.md', rev: 1, content_sha256: sha(Buffer.from(aBody)) }, content: aBody });
+    }
+    if (req.url.includes('/b.md')) {
+      // Simulate user creating b.md while fetch is in flight.
+      writeFileSync(join(out, 'b.md'), 'user new draft b\n');
+      return reply({ doc: { doc_id: 'doc-b', path: 'b.md', rev: 1, content_sha256: sha(Buffer.from(bBody)) }, content: bBody });
+    }
+    if (req.url.includes('/c.md')) {
+      // Simulate user editing tracked c.md while fetch is in flight.
+      writeFileSync(join(out, 'c.md'), 'user edited draft c\n');
+      return reply({ doc: { doc_id: 'doc-c', path: 'c.md', rev: 2, content_sha256: sha(Buffer.from(cBody)) }, content: cBody });
+    }
+    res.writeHead(404); res.end();
+  });
+  try {
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const site = 'http://127.0.0.1:' + srv.address().port;
+    writeFileSync(join(dir, 'knowledge.json'), JSON.stringify({ default_site: site, sites: { [site]: { token: TOKEN } } }));
+    const res = await run(process.execPath, [join(plugin, 'skills/appbase/scripts/appbase-kb.mjs'), 'pull', 'team', out],
+      { env: { ...process.env, APPBASE_CONFIG_DIR: dir, APPBASE_SITE: site } });
+    assert.match(res.stdout, /pulled 1 file\(s\)/);
+    assert.match(res.stdout, /b\.md \(未追跡の既存ファイルを保護\)/);
+    assert.match(res.stdout, /c\.md \(手元で変更された未送信原稿を保護\)/);
+    assert.equal(readFileSync(join(out, 'a.md'), 'utf8'), aBody);
+    assert.equal(readFileSync(join(out, 'b.md'), 'utf8'), 'user new draft b\n');
+    assert.equal(readFileSync(join(out, 'c.md'), 'utf8'), 'user edited draft c\n');
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('export json preserves U+2028 and U+2029 inside string values', async () => {
+  const { srv, state, site } = await server();
+  const home = mkdtempSync(join(tmpdir(), 'appbase-export-ls-'));
+  const env = { ...process.env, APPBASE_CONFIG_DIR: join(home, 'config'), APPBASE_ALLOW_HTTP: '1' };
+  const cli = (...args) => run(process.execPath, [script, ...args], { env, cwd: home });
+  try {
+    await cli('login-start', site, '--remote', '--data');
+    state.approved = true;
+    state.tokenScope = 'deploy_data';
+    await cli('login-wait');
+    const special = 'a\u2028b\u2029c\nd';
+    state.onExport = ({ send }) => send(200, {
+      records: [{ id: 'r1', text: special }],
+      has_more: false,
+      next_after: null,
+    });
+    const outFile = join(home, 'out.json');
+    await cli('export', 'demo_app', '--table', 'expense', '--env', 'staging', '--format', 'json', '--out', outFile);
+    const parsed = JSON.parse(readFileSync(outFile, 'utf8'));
+    assert.deepEqual(parsed, [{ id: 'r1', text: special }]);
+  } finally {
+    srv.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});

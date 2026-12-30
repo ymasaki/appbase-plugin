@@ -47,13 +47,12 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import { dev, Fail, runTests, trustedBuild } from './local.mjs';
-import { formatReport, verifyUi } from './verify-ui.mjs';
 
 const SKILL = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const API = '/_deploy/v1';
@@ -1624,51 +1623,107 @@ async function exportData(app, flags) {
 
   const site = currentSite(flags);
   const token = tokenFor(site);
-  const records = [];
+  const outPath = flags.out ? resolve(flags.out) : null;
+  let tmpPath = null;
+  let fd = null;
+  let total = 0;
+  const writeChunk = (str) => {
+    if (fd !== null) {
+      const buf = Buffer.from(str, 'utf8');
+      let offset = 0;
+      while (offset < buf.length) {
+        const n = writeSync(fd, buf, offset, buf.length - offset);
+        if (n <= 0) throw new Error('short write');
+        offset += n;
+      }
+    } else {
+      process.stdout.write(str);
+    }
+  };
+  const openSink = () => {
+    if (outPath) {
+      tmpPath = join(dirname(outPath), `.appbase-export-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
+      fd = openSync(tmpPath, 'wx', 0o600);
+    }
+    if (format === 'csv') writeChunk('\uFEFFid,data\r\n');
+    else writeChunk('[');
+  };
+  let opened = false;
   let after = null;
-  for (let page = 0; page < 10000; page++) {
-    const query = new URLSearchParams({ format: 'json', limit: '500' });
-    if (after) query.set('after', after);
-    let data;
-    let text;
-    try {
-      ({ data, text } = await call(site, 'GET', `/apps/${app}/${env}/tables/${table}/export?${query}`, undefined, { token }));
-    } catch (e) {
-      throw withDataScopeHint(site, e);
-    }
-    const unsafeNum = findUnsafeJsonNumber(text);
-    if (unsafeNum !== null) {
-      if (unsafeNum.reason === 'non_finite') {
-        throw new Fail(`JavaScript で扱えない数値（${unsafeNum.token}）が含まれているため書き出せません。ローカル CLI（appbase export）または API の生応答をご利用ください`);
+  try {
+    for (let page = 0; page < 10000; page++) {
+      const query = new URLSearchParams({ format: 'json', limit: '500' });
+      if (after) query.set('after', after);
+      let data;
+      let text;
+      try {
+        ({ data, text } = await call(site, 'GET', `/apps/${app}/${env}/tables/${table}/export?${query}`, undefined, { token }));
+      } catch (e) {
+        throw withDataScopeHint(site, e);
       }
-      throw new Fail(`JavaScript で正確に扱えない大きな整数（${unsafeNum.token}）が含まれているため書き出せません。ローカル CLI（appbase export）または API の生応答をご利用ください`);
-    }
-    if (!data || typeof data !== 'object' || Array.isArray(data)
-      || !Array.isArray(data.records) || typeof data.has_more !== 'boolean'
-      || !data.records.every((r) => Boolean(r) && typeof r === 'object' && !Array.isArray(r) && typeof r.id === 'string' && r.id.length > 0)
-    ) {
-      throw new Fail('エクスポート応答の形式が正しくありません');
-    }
-    records.push(...data.records);
-    if (!data.has_more) {
-      const output = format === 'csv'
-        ? formatRecordsCsv(records)
-        : JSON.stringify(records, null, 2) + '\n';
-      if (flags.out) {
-        writeFileSync(flags.out, output, 'utf8');
-        say(`書き出しました: ${flags.out}（${records.length} 件）`);
-      } else {
-        process.stdout.write(output);
+      const unsafeNum = findUnsafeJsonNumber(text);
+      if (unsafeNum !== null) {
+        if (unsafeNum.reason === 'non_finite') {
+          throw new Fail(`JavaScript で扱えない数値（${unsafeNum.token}）が含まれているため書き出せません。ローカル CLI（appbase export）または API の生応答をご利用ください`);
+        }
+        throw new Fail(`JavaScript で正確に扱えない大きな整数（${unsafeNum.token}）が含まれているため書き出せません。ローカル CLI（appbase export）または API の生応答をご利用ください`);
       }
-      return;
+      if (!data || typeof data !== 'object' || Array.isArray(data)
+        || !Array.isArray(data.records) || typeof data.has_more !== 'boolean'
+        || !data.records.every((r) => Boolean(r) && typeof r === 'object' && !Array.isArray(r) && typeof r.id === 'string' && r.id.length > 0)
+      ) {
+        throw new Fail('エクスポート応答の形式が正しくありません');
+      }
+      if (!opened) {
+        openSink();
+        opened = true;
+      }
+      if (format === 'csv') {
+        if (data.records.length > 0) {
+          let buf = '';
+          for (const { id, revision, created_at, updated_at, ...rest } of data.records) {
+            buf += `${csvField(id)},${csvField(JSON.stringify(rest))}\r\n`;
+          }
+          writeChunk(buf);
+        }
+      } else if (data.records.length > 0) {
+        let buf = '';
+        for (const record of data.records) {
+          buf += total === 0 ? '\n' : ',\n';
+          buf += `  ${JSON.stringify(record, null, 2).replaceAll('\n', '\n  ')}`;
+          total++;
+        }
+        writeChunk(buf);
+      }
+      if (format === 'csv') total += data.records.length;
+      if (!data.has_more) {
+        if (format === 'json') writeChunk(total === 0 ? ']\n' : '\n]\n');
+        if (fd !== null) {
+          closeSync(fd);
+          fd = null;
+          renameSync(tmpPath, outPath);
+          tmpPath = null;
+          say(`書き出しました: ${flags.out}（${total} 件）`);
+        }
+        return;
+      }
+      const next = data.next_after;
+      if (typeof next !== 'string' || !next || next === after) {
+        throw new Fail('エクスポートの継続位置が正しくありません。最初からやり直してください');
+      }
+      after = next;
     }
-    const next = data.next_after;
-    if (typeof next !== 'string' || !next || next === after) {
-      throw new Fail('エクスポートの継続位置が正しくありません。最初からやり直してください');
+    throw new Fail('エクスポートのページ数が上限を超えました');
+  } catch (e) {
+    if (fd !== null) {
+      try { closeSync(fd); } catch {}
+      fd = null;
     }
-    after = next;
+    if (tmpPath) {
+      try { rmSync(tmpPath, { force: true }); } catch {}
+    }
+    throw e;
   }
-  throw new Fail('エクスポートのページ数が上限を超えました');
 }
 
 const MAX_LOG_ENTRIES = 10000;
@@ -2034,6 +2089,7 @@ async function main() {
     case 'test': process.exitCode = await runTests(args[0]); return;
     case 'dev': process.exitCode = await dev(args[0], flags); return;
     case 'verify-ui': {
+      const { formatReport, verifyUi } = await import('./verify-ui.mjs');
       const report = await verifyUi(args[0] || '.', {
         shots: flags.shots || null,
         role: flags.role || null,

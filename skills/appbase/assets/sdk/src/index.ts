@@ -67,7 +67,10 @@ function showResourceError(error: AppBaseError): void {
     const close = document.createElement("button");
     close.type = "button";
     close.textContent = "閉じる";
-    close.addEventListener("click", () => notice.remove());
+    close.addEventListener("click", () => {
+      notice.remove();
+      if (resourceNotice?.dialog === notice) resourceNotice = undefined;
+    });
     notice.append(message, reference, close);
     document.body.append(notice);
     resourceNotice = { dialog: notice, message, reference };
@@ -412,8 +415,29 @@ export interface CsvColumn<R> {
  * or a full-width ＝ ＋ － ＠. The same rule as the platform's CSV (docs/generation-design.md §17.2).
  */
 function startsFormula(text: string): boolean {
-  const first = text.replace(/^[ \u3000]+/, "").charAt(0);
-  return first !== "" && "=+-@\t\r\n＝＋－＠".includes(first);
+  let i = 0;
+  const len = text.length;
+  while (i < len) {
+    const c = text.charCodeAt(i);
+    if (c === 0x20 || c === 0x3000) {
+      i++;
+      continue;
+    }
+    return (
+      c === 0x3d || // '='
+      c === 0x2b || // '+'
+      c === 0x2d || // '-'
+      c === 0x40 || // '@'
+      c === 0x09 || // '\t'
+      c === 0x0d || // '\r'
+      c === 0x0a || // '\n'
+      c === 0xff1d || // '＝'
+      c === 0xff0b || // '＋'
+      c === 0xff0d || // '－'
+      c === 0xff20 // '＠'
+    );
+  }
+  return false;
 }
 
 function csvField(value: unknown): string {
@@ -444,7 +468,7 @@ export function toCsv<R>(rows: readonly R[], columns: readonly CsvColumn<R>[], o
   const read = (row: R, c: CsvColumn<R>) => (typeof c.value === "function" ? c.value(row) : row[c.value]);
   const lines = [columns.map((c) => csvField(c.header)).join(",")];
   for (const row of rows) lines.push(columns.map((c) => csvField(read(row, c))).join(","));
-  return (options.bom === false ? "" : "\uFEFF") + lines.map((l) => `${l}\r\n`).join("");
+  return (options.bom === false ? "" : "\uFEFF") + lines.join("\r\n") + "\r\n";
 }
 
 /** Saves CSV text as a file in the browser (`name` should end with .csv). */
@@ -454,5 +478,5 @@ export function downloadCsv(name: string, text: string): void {
   a.href = url;
   a.download = name;
   a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 0);
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }

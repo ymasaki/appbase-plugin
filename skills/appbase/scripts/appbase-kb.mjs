@@ -503,51 +503,76 @@ async function cmdPull(creds, pos) {
 
   const state = loadState(absDir);
   const skipped = [];
-  let written = 0;
-
-  for (const item of remote) {
-    const key = `${space}/${item.path}`;
+  const toFetch = [];
+  const checkLocal = (item, key) => {
     const dest = ensureNoSymlinksAndInside(absDir, item.path);
     const tracked = state.files[key];
-
     if (tryLstat(dest)) {
       const curHash = sha256(readFileSync(dest));
       if (!tracked || tracked.doc_id !== item.doc_id || tracked.path !== item.path) {
-        skipped.push(`${item.path} (未追跡の既存ファイルを保護)`);
-        continue;
+        return { dest, skip: `${item.path} (未追跡の既存ファイルを保護)` };
       }
       if (curHash !== tracked.content_sha256) {
-        skipped.push(`${item.path} (手元で変更された未送信原稿を保護)`);
-        continue;
+        return { dest, skip: `${item.path} (手元で変更された未送信原稿を保護)` };
       }
       if (tracked.rev === item.rev && curHash === item.content_sha256) {
+        return { dest, unchanged: true };
+      }
+    }
+    return { dest };
+  };
+
+  for (const item of remote) {
+    const key = `${space}/${item.path}`;
+    const local = checkLocal(item, key);
+    if (local.skip) {
+      skipped.push(local.skip);
+      continue;
+    }
+    if (local.unchanged) continue;
+    toFetch.push({ item, key });
+  }
+
+  let written = 0;
+  let nextIdx = 0;
+  const concurrency = Math.min(6, toFetch.length);
+  const worker = async () => {
+    while (true) {
+      const idx = nextIdx++;
+      if (idx >= toFetch.length) return;
+      const { item, key } = toFetch[idx];
+      const res = await reqJson(creds, 'GET', `/docs/${encodeURIComponent(space)}/${encodeDocPath(item.path)}?inline=1`);
+      const doc = res.doc || res;
+      const inlineContent = typeof res.content === 'string' ? res.content : null;
+      let full;
+      if (inlineContent !== null) {
+        full = Buffer.from(inlineContent, 'utf8');
+        if (sha256(full) !== doc.content_sha256) {
+          throw new Fail(`SHA-256 不一致: ${item.path}`);
+        }
+      } else {
+        full = await fetchFullDocument(creds, doc.doc_id, doc.rev, doc.content_sha256);
+      }
+      // Re-verify path safety and local draft state right before writing (no await between check and write).
+      const local = checkLocal(item, key);
+      if (local.skip) {
+        skipped.push(local.skip);
         continue;
       }
+      if (local.unchanged) continue;
+      mkdirSync(dirname(local.dest), { recursive: true });
+      writeFileSync(local.dest, full);
+      state.files[key] = {
+        doc_id: doc.doc_id,
+        space,
+        path: item.path,
+        rev: doc.rev,
+        content_sha256: doc.content_sha256,
+      };
+      written++;
     }
-
-    const res = await reqJson(creds, 'GET', `/docs/${encodeURIComponent(space)}/${encodeDocPath(item.path)}?inline=1`);
-    const doc = res.doc || res;
-    const inlineContent = typeof res.content === 'string' ? res.content : null;
-    let full;
-    if (inlineContent !== null) {
-      full = Buffer.from(inlineContent, 'utf8');
-      if (sha256(full) !== doc.content_sha256) {
-        throw new Fail(`SHA-256 不一致: ${item.path}`);
-      }
-    } else {
-      full = await fetchFullDocument(creds, doc.doc_id, doc.rev, doc.content_sha256);
-    }
-    mkdirSync(dirname(dest), { recursive: true });
-    writeFileSync(dest, full);
-    state.files[key] = {
-      doc_id: doc.doc_id,
-      space,
-      path: item.path,
-      rev: doc.rev,
-      content_sha256: doc.content_sha256,
-    };
-    written++;
-  }
+  };
+  await Promise.all(Array.from({ length: concurrency }, worker));
 
   saveState(absDir, state);
   console.log(`pulled ${written} file(s) into ${absDir}`);
