@@ -15,6 +15,7 @@ AppBase のクラウドで、アプリを検査・ステージング・本番・
 | 401 | `unauthorized` | トークンがない・期限切れ・取り消し済み |
 | 403 | `app_creation_request_required`・`app_creation_denied` | 新しいアプリの作成に承認が要る・禁止されている（下の「新しいアプリ」） |
 | 403 | `forbidden` | そのアプリのアプリオーナーでない、会社のメンバーでない、ブラウザからの要求、またはデータ操作に必要な範囲（`scope=deploy_data`・`scope=staging_data`・`scope=staging_data_files`）がない |
+| 403 | `production_not_allowed` | この端末のログインに本番の操作が許可されていない（下の「ログイン」の「本番の操作」） |
 | 404 | `not_found`・`source_not_available` | アプリ ID がこのクラウドにない・まだ公開されていない・指定バージョンにオンラインソースが保存されていない |
 | 409 | `app_id_taken` | そのアプリ ID は、ほかの人のアプリで使われている |
 | 409 | `publication_failed`・`upload_used`・`external_access_required` | 公開状態、アップロード、許可の不足を調べる |
@@ -23,21 +24,24 @@ AppBase のクラウドで、アプリを検査・ステージング・本番・
 | 410 | `expired`・`upload_expired`・`candidate_expired` | 承認・アップロード・ビルド候補（24 時間）の期限切れ |
 | 413 / 415 | `too_large` / `json_required` | 本文が大きすぎる / JSON でない |
 | 421 | なし | 管理画面のホスト以外 |
-| 428 | `pending` / `confirmation_required` | まだ承認されていない / 本番の確認（`confirm_production`）がない |
+| 428 | `pending` / `confirmation_required` | まだ承認されていない・承認と組になる `proof` がない／違う / 本番の確認（`confirm_production`）がない |
 | 429 | `too_many_terminals`・`too_many_uploads`・`too_many_candidates` | 有効な端末（20）・未使用のアップロード（10）・有効期限（24 時間）内のビルド候補（20）が多すぎる |
 | 504 | `build_timeout` / なし | クラウドビルドの時間切れ、または 29 秒で応答が打ち切られた（`stage` 等は**結果不明**のため `GET /apps/{app}` で確かめる） |
 
 ## ログイン（端末の承認）
 
 1. 端末で 32 バイトの乱数 `secret` を作り、16 進の小文字 64 文字にする。`code = sha256(secret)`（16 進の小文字 64 文字）。
-2. 利用者に `<管理画面のURL>/deploy-login?code=<code>`（データ操作を含める場合は `&scope=deploy_data`、ステージングのデータだけなら `&scope=staging_data`、ステージングのファイルも含める場合は `&scope=staging_data_files`）を開いてもらう。画面には照合コード（`code` の先頭 8 文字を大文字にして `XXXX-XXXX`）と要求している範囲が出るので、端末にも同じものを表示して見比べてもらう。
-   利用者がログインして「承認する」を押すと、10 分間有効な承認ができる。**`secret` は端末の外に出さない。**
-3. 端末は 3 秒ごとに `POST /token` を呼ぶ。
+2. 端末は自分のパソコンの `127.0.0.1` の空きポート（1024 以上）で HTTP の待ち受けを始める。
+3. 利用者に `<管理画面のURL>/deploy-login?code=<code>&port=<待ち受けのポート>` を、**端末と同じパソコンのブラウザ**で開いてもらう（データ操作を含める場合は `&scope=deploy_data`、ステージングのデータだけなら `&scope=staging_data`、ステージングのファイルも含める場合は `&scope=staging_data_files` を足す）。画面には照合コード（`code` の先頭 8 文字を大文字にして `XXXX-XXXX`）と要求している範囲が出るので、端末にも同じものを表示して見比べてもらう。
+   利用者がログインして「承認する」を押すと、10 分間有効な承認ができ、ブラウザは `http://127.0.0.1:<port>/?proof=<64 hex>` へ移動する。`proof` は承認ごとに 1 回だけ作られる値で、端末はこの待ち受けで受け取る。**`secret` は端末の外に出さない。**
+4. 端末は `proof` を受け取ったら `POST /token` に `secret` と `proof` を送る。
+
+ブラウザが別のパソコンにある・ブラウザのない環境では、待ち受けずに `&port=…` の代わりに `&remote=1` を付けたアドレスを開いてもらい、3 秒ごとに `secret` だけで `POST /token` を呼ぶ（`appbase.mjs login --remote`）。このログインは下の「本番の操作」が未許可で始まる（クラウドの更新の途中だけは `production` が `true` で返り、本番にも届く）。`port` と `remote=1` のどちらもない・両方ある・ポートが 1024 未満などのアドレスは、画面も承認の要求（400）も止まり、`remote=1` の方式としては扱われない。
 
 ```
-POST /token        {"secret": "<64 hex>"}
-→ 200 {"token": "...", "expires_at": "2026-11-12T00:00:00.000Z", "user": "...", "tenant": "...", "scope"?: "deploy_data" | "staging_data" | "staging_data_files"}
-→ 428 {"error": {"code": "pending"}}       まだ承認されていない（待って再試行）
+POST /token        {"secret": "<64 hex>", "proof"?: "<64 hex>"}
+→ 200 {"token": "...", "expires_at": "2026-11-12T00:00:00.000Z", "user": "...", "tenant": "...", "production": true | false, "scope"?: "deploy_data" | "staging_data" | "staging_data_files"}
+→ 428 {"error": {"code": "pending"}}       まだ承認されていない。`port` 付きで承認されたのに `proof` がない・違うときも同じ（承認は残る。待って再試行）
 → 410 {"error": {"code": "expired"}}       承認から 10 分を過ぎた（やり直す）
 ```
 
@@ -45,8 +49,10 @@ POST /token        {"secret": "<64 hex>"}
 
 ```
 DELETE /token      このトークンを取り消す（ログアウト）→ 204
-GET /me            → {"user", "name", "tenant", "service", "login_id", "prod_app": string|null, "expires_at", "scope"?: "deploy_data" | "staging_data" | "staging_data_files"}
+GET /me            → {"user", "name", "tenant", "service", "login_id", "production": true | false, "prod_app": string|null, "expires_at", "scope"?: "deploy_data" | "staging_data" | "staging_data_files"}
 ```
+
+**本番の操作**: `production` が `false` のログイン（`remote=1` で承認したもの）は、本番への公開（`promote`）、本番を戻す（`rollback` の `env=prod`）、本番の操作の `resume`・`cancel`、`prod` の `export`（本番データ操作 `prod_app` を許可したアプリを除く）、`prod` の `logs` が 403 `production_not_allowed` になる。ステージングの操作は変わらない。本人が管理画面の「アカウント設定」→「端末のログイン」で、`login_id` の行のメニュー「本番の操作を許可する」を選ぶと `true` になり、同じメニューで取り消せる。許可はそのログインの期限か取り消しまで続く。`port` 付きで承認したログインは最初から `true`。
 
 ## アプリと状態
 
@@ -132,13 +138,13 @@ POST /apps/{app}/promote    {"confirm_production": true, "expected_staging_gener
 POST /apps/{app}/rollback   {"env": "staging" | "prod", "confirm_production": true}   一つ前のバージョンへ（データは戻らない）
 ```
 
-- 本番を変える要求は、毎回 `confirm_production: true` がないと 428（前の要求の確認は引き継がない）。アプリオーナーだけ。
+- 本番を変える要求は、毎回 `confirm_production: true` がないと 428（前の要求の確認は引き継がない）。アプリオーナーだけ。本番の操作が未許可のログインは 403 `production_not_allowed`（「ログイン」の「本番の操作」）。
 - ドキュメント本番昇格ゲートが有効なセルでソース付きビルドを昇格するときは、`GET /apps/{app}` で確認した `environments.staging.generation` を `expected_staging_generation` に渡す（未指定は 422 `generation_required`、確認後にステージングが変わっていれば 409 `staging_changed`）。`docs/app.md` が本番公開の最低基準を満たさない場合は 422 `doc_required`（`details.missing` に不足理由）を返す。レガシービルドと `rollback` は対象外。
 - ステージングのソースに `tests/` があるときは、そのソースと今のエンジンで完了した結果だけを見る: 落ちたテストがあれば 422 `tests_failed`（`details` は値を含まない結果）、結果がない・実行中・エンジンが違えば 409 `tests_pending`、時間切れなどで不明なら 409 `tests_unknown`（どちらも `POST /apps/{app}/tests` で流し直す）。本番のソースにテストがありステージングのソースにないときは、`confirm_tests_removed: true` がなければ 409 `tests_removed`。テストのないアプリは対象外。
 
 ## データの一括エクスポートとステージング初期化
 
-`scope=deploy_data` を付けて承認した端末トークン（`login --data`）が使える。`scope=staging_data`（`login --staging-data`）と `staging_data_files` では `staging` の書き出しと初期化だけができ、`prod` の書き出しは 403。通常の公開用トークンは 403 `forbidden` で拒否される。例外として本番データ操作を許可した端末では、承認時の範囲にかかわらず対象アプリの `prod` の書き出しも可能。アプリオーナーだけ。
+`scope=deploy_data` を付けて承認した端末トークン（`login --data`）が使える。`scope=staging_data`（`login --staging-data`）と `staging_data_files` では `staging` の書き出しと初期化だけができ、`prod` の書き出しは 403。通常の公開用トークンは 403 `forbidden` で拒否される。例外として本番データ操作を許可した端末では、承認時の範囲にかかわらず対象アプリの `prod` の書き出しも可能。それ以外の `prod` の書き出しと `prod` の `logs` は、本番の操作が未許可のログインでは 403 `production_not_allowed`。アプリオーナーだけ。
 
 ```
 

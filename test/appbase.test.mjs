@@ -82,6 +82,10 @@ function server() {
     if (path === '/token' && req.method === 'POST') {
       assert.match(body.secret, /^[0-9a-f]{64}$/);
       state.code = sha(body.secret);
+      state.redeemed = (state.redeemed || 0) + 1;
+      // The usual login: the cloud issues the token only with what the browser carried.
+      if (state.proof && body.proof !== state.proof) return send(428, { error: { code: 'pending', message: 'まだ承認されていません' } });
+      if (state.proof) return send(200, { token: TOKEN, expires_at: '2099-01-01T00:00:00.000Z', user: 'ann', tenant: 'acme', production: true });
       return state.approved
         ? send(200, { token: TOKEN, expires_at: '2099-01-01T00:00:00.000Z', user: 'ann', tenant: 'acme', ...(state.tokenScope ? { scope: state.tokenScope } : {}) })
         : send(428, { error: { code: 'pending', message: 'まだ承認されていません' } });
@@ -108,7 +112,7 @@ function server() {
       return send(200, { dry_run: body.dry_run, count: body.changes.length, ids: body.changes.map((c) => c.id), request_id: 'req-1' });
     }
     if (path === '/token' && req.method === 'DELETE') return send(204);
-    if (path === '/me') return send(200, { user: 'ann', name: 'Ann', tenant: 'acme', service: 'https://www.example/', login_id: 'a1234567-1234', prod_app: state.production ? 'demo_app' : null, expires_at: '2099-01-01', ...(state.tokenScope ? { scope: state.tokenScope } : {}) });
+    if (path === '/me') return send(200, { user: 'ann', name: 'Ann', tenant: 'acme', service: 'https://www.example/', login_id: 'a1234567-1234', prod_app: state.production ? 'demo_app' : null, expires_at: '2099-01-01', ...(state.tokenScope ? { scope: state.tokenScope } : {}), ...(state.proof ? { production: true } : {}) });
     if (path === '/apps') {
       if (state.appPages) return send(200, state.appPages[url.searchParams.get('cursor') || '']);
       return send(200, { apps: [{ app: 'demo_app', owner: null, environments: {}, urls: {} }] });
@@ -275,8 +279,8 @@ test('files-staging requires explicit approval, verifies transfers and stops on 
   const bytes = Buffer.from('{"sample":true}');
   writeFileSync(join(home, 'sample.json'), bytes);
   try {
-    await assert.rejects(cli('login-start', site, '--files'), /--staging-data/);
-    const approval = await cli('login-start', site, '--staging-data', '--files');
+    await assert.rejects(cli('login-start', site, '--remote', '--files'), /--staging-data/);
+    const approval = await cli('login-start', site, '--remote', '--staging-data', '--files');
     assert.match(approval.stdout, /scope=staging_data_files/);
     assert.match(approval.stdout, /ステージング全体を初期化すると、添付ファイルを含むすべてのデータが削除されます/);
     state.approved = true;
@@ -344,8 +348,8 @@ test('edit-staging changes staging rows alone and distinguishes refusals from un
     return ['edit-staging', 'demo_app', '--table', 'expense', '--file', file, ...more];
   };
   try {
-    await fails(['login-start', site, '--data', '--staging-data'], /同時に指定できません/);
-    const start = await cli('login-start', site, '--staging-data');
+    await fails(['login-start', site, '--remote', '--data', '--staging-data'], /同時に指定できません/);
+    const start = await cli('login-start', site, '--remote', '--staging-data');
     assert.ok(start.stdout.includes('&scope=staging_data'));
     assert.match(start.stdout, /本番のデータは対象外/);
     state.tokenScope = 'staging_data';
@@ -444,6 +448,46 @@ test('edit-staging changes staging rows alone and distinguishes refusals from un
   }
 });
 
+test('the usual login returns to this computer, and the secret alone is not sent', async () => {
+  const { srv, state, site } = await server();
+  const home = mkdtempSync(join(tmpdir(), 'appbase-plugin-'));
+  const env = { ...process.env, APPBASE_CONFIG_DIR: join(home, 'config'), APPBASE_ALLOW_HTTP: '1' };
+  const cli = (...args) => run(process.execPath, [script, ...args], { env, cwd: home });
+  const pendingPath = join(home, 'config', 'pending-login.json');
+  try {
+    const started = await cli('login-start', site);
+    const pending = JSON.parse(readFileSync(pendingPath, 'utf8'));
+    assert.ok(pending.port >= 1024 && !pending.remote);
+    assert.ok(started.stdout.includes(`${site}/deploy-login?code=${sha(pending.secret)}&port=${pending.port}`));
+    assert.match(started.stdout, /このパソコンのブラウザ/);
+    // Approved elsewhere, nothing arrives here: the terminal asks the cloud for nothing.
+    state.approved = true;
+    await assert.rejects(cli('login-wait', '--timeout', '1'), (e) => { assert.match(e.stderr, /承認を待つ時間が過ぎました/); return true; });
+    assert.equal(state.redeemed, undefined);
+    // The listener takes only what looks like the console's answer, from this computer's address.
+    const local = `http://127.0.0.1:${pending.port}`;
+    assert.equal((await fetch(`${local}/?proof=short`)).status, 404);
+    assert.equal((await fetch(`${local}/other?proof=${'a'.repeat(64)}`)).status, 404);
+    // A page elsewhere can only bring a wrong one, which the cloud refuses; the right one follows.
+    state.proof = 'b'.repeat(64);
+    assert.equal((await fetch(`${local}/?proof=${'a'.repeat(64)}`, { redirect: 'manual' })).status, 302);
+    const waiting = cli('login-wait');
+    await new Promise((r) => setTimeout(r, 1200));
+    const back = await fetch(`${local}/?proof=${state.proof}`);
+    assert.ok(back.url.endsWith('/done') && (await back.text()).includes('端末に戻ってください'), 'the proof leaves the address');
+    assert.match((await waiting).stdout, /ログインしました: ann（acme）/);
+    assert.equal(state.redeemed, 2, 'once with the wrong one, once with the right one');
+    assert.ok(!existsSync(pendingPath));
+    assert.match((await cli('whoami')).stdout, /本番の操作: 許可、本番データ操作: オフ/);
+    // The listener ends with the login.
+    await new Promise((r) => setTimeout(r, 1500));
+    await assert.rejects(fetch(`${local}/done`));
+  } finally {
+    srv.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('login, create, check, stage, production confirmation and an unknown result', async () => {
   const { srv, state, site } = await server();
   const home = mkdtempSync(join(tmpdir(), 'appbase-plugin-'));
@@ -457,7 +501,7 @@ test('login, create, check, stage, production confirmation and an unknown result
     await fails(['login-start', 'http://example.com'], /https:\/\//);
 
     // Login: the address carries sha256(secret); the secret and the token never appear.
-    const started = await cli('login-start', site);
+    const started = await cli('login-start', site, '--remote');
     const pending = JSON.parse(readFileSync(join(home, 'config', 'pending-login.json'), 'utf8'));
     const code = sha(pending.secret);
     assert.ok(started.stdout.includes(`${site}/deploy-login?code=${code}`));
@@ -853,7 +897,7 @@ test('source publishing: stage sends the screens and their source, and pull', as
   };
   try {
     state.approved = true;
-    await cli('login-start', site);
+    await cli('login-start', site, '--remote');
     await cli('login-wait');
 
     // /uploads -> /builds -> /stage {candidate_id}: the source in ui/ and what its build wrote.
@@ -1039,7 +1083,7 @@ test('source publishing: stage sends the screens and their source, and pull', as
     assert.equal(state.seen.length, seenBeforeWrongConfirm, 'wrong confirm or prod must fail before any HTTP call');
     await fails(['reset-staging', 'demo_app', '--confirm', 'demo_app'], /scope=deploy_data[\s\S]*login .* --data/);
 
-    const dataStart = await cli('login-start', site, '--data');
+    const dataStart = await cli('login-start', site, '--remote', '--data');
     assert.ok(dataStart.stdout.includes(`${site}/deploy-login?code=`) && dataStart.stdout.includes('&scope=deploy_data'));
     assert.match(dataStart.stdout, /データの一括エクスポートとステージング初期化/);
     state.tokenScope = 'deploy_data';
@@ -1183,7 +1227,7 @@ test('app docs: template, check, stage, status, promote gate, pull', async () =>
   };
   try {
     state.approved = true;
-    await cli('login-start', site);
+    await cli('login-start', site, '--remote');
     await cli('login-wait');
 
     // 1. new creates docs/app.md with template marker & expanded name (including $&, $1, __SERVER_REFERENCE__).
@@ -1422,7 +1466,7 @@ test('app tests: tests/ in check, builds, status, promote, rerun and appbase.jso
   };
   try {
     state.approved = true;
-    await cli('login-start', site);
+    await cli('login-start', site, '--remote');
     await cli('login-wait');
     const app = join(home, 'tested');
     await cli('new', app, '--id', 'demo_app', '--name', 'テストあり', '--no-install');

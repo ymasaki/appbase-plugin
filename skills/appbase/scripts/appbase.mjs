@@ -2,8 +2,9 @@
 // AppBase skill: create an app from the template and publish it to an AppBase cloud through
 // the developer deploy API (references/api.md). Node.js 20+ only, no packages.
 //
-//   appbase.mjs login <管理画面のURL> [--staging-data [--files] | --data]   approve this terminal in the browser (start + wait)
-//   appbase.mjs login-start <管理画面のURL> [--staging-data [--files] | --data] / login-wait
+//   appbase.mjs login <管理画面のURL> [--staging-data [--files] | --data] [--remote]   approve this terminal in the browser (start + wait)
+//   appbase.mjs login-start <管理画面のURL> [--staging-data [--files] | --data] [--remote] / login-wait
+//                                              the approval returns to this computer; --remote is for a terminal without a browser beside it
 //   appbase.mjs logout | whoami | apps [--prefix <id>] [--after <cursor>] [--all] | status <app>
 //   appbase.mjs new <dir> --id <app_id> --name <表示名> [--no-install]
 //   appbase.mjs pull <app> <dir> [--env prod|staging] [--version <n>] [--no-install]
@@ -44,7 +45,8 @@
 // Options: --site <管理画面のURL> (or APPBASE_SITE) picks the cloud; APPBASE_CONFIG_DIR
 // moves the credentials directory.
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { createServer } from 'node:http';
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
@@ -148,7 +150,7 @@ function parse(argv) {
     const a = argv[i];
     if (!a.startsWith('--')) { args.push(a); continue; }
     const key = a.slice(2);
-    if (['confirm-production', 'confirm-tests-removed', 'no-install', 'no-build', 'no-typecheck', 'open', 'all', 'status', 'data', 'staging-data', 'files', 'dry-run', 'wait', 'json', 'reset'].includes(key)) flags[key] = true;
+    if (['confirm-production', 'confirm-tests-removed', 'no-install', 'no-build', 'no-typecheck', 'open', 'all', 'status', 'data', 'staging-data', 'files', 'remote', 'dry-run', 'wait', 'json', 'reset'].includes(key)) flags[key] = true;
     else if (i + 1 < argv.length) flags[key] = argv[++i];
     else throw new Fail(`--${key} に値がありません`);
   }
@@ -232,21 +234,79 @@ const SCOPES = {
   staging_data_files: { label: '公開＋ステージングの行・ファイル操作', note: 'この端末は 90 日間、本番を含む公開ができます。所有する各アプリのステージングでは、行の読み書き・削除とファイルの一覧・追加・取得ができます。アプリ内の閲覧制限にかかわらず、保存済みの全ファイルを取得できます。本番のデータは直接は読み書きできません。この端末でステージング全体を初期化すると、添付ファイルを含むすべてのデータが削除されます。' },
   staging_data: { label: '公開＋ステージングのデータ操作', note: '注意: --staging-data を指定したため、承認するとステージングのデータの読み出し・追加・修正・削除・初期化も許可されます（本番のデータは対象外です）。' },
 };
-function loginStart(siteArg, flags = {}) {
+// The usual login returns to this computer (RFC 8252's loopback): a listener on 127.0.0.1 takes
+// what the console handed the browser, and the token is issued only for the secret together with
+// it. Someone who started a login elsewhere and had it approved holds the secret alone.
+const PROOF_RE = /^[0-9a-f]{64}$/;
+const LOGIN_MS = 600_000;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** Not a command: `login-start` starts this file again, detached, with this variable set. */
+const LOGIN_LISTEN = 'APPBASE_LOGIN_LISTEN';
+/** Lives until the login ends or is replaced. */
+function loginListen() {
+  const mine = readJson(PENDING, null)?.secret;
+  if (!mine) return;
+  const same = () => readJson(PENDING, null)?.secret === mine;
+  const server = createServer((req, res) => {
+    const page = (status, text) => {
+      res.writeHead(status, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+      res.end(`<!doctype html><meta charset="utf-8"><title>AppBase</title><p>${text}</p>`);
+    };
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (req.method !== 'GET' || req.headers.host !== `127.0.0.1:${server.address().port}`) return page(400, 'このアドレスは使えません。');
+    if (url.pathname === '/done') return page(200, 'ログインの承認を受け取りました。この画面を閉じて、端末に戻ってください。');
+    const proof = url.searchParams.get('proof') || '';
+    if (url.pathname !== '/' || !PROOF_RE.test(proof) || !same()) return page(404, 'このアドレスは使えません。端末で appbase.mjs login をやり直してください。');
+    // Kept beside the secret; a wrong one is refused by the cloud and replaced by the next.
+    writePrivate(PENDING, { ...readJson(PENDING, {}), proof });
+    // The proof leaves the address bar and the history.
+    res.writeHead(302, { location: '/done', 'cache-control': 'no-store' });
+    res.end();
+  });
+  server.listen(0, '127.0.0.1', () => {
+    if (same()) writePrivate(PENDING, { ...readJson(PENDING, {}), port: server.address().port });
+  });
+  const until = Date.now() + LOGIN_MS;
+  const timer = setInterval(() => {
+    if (same() && Date.now() < until) return;
+    clearInterval(timer);
+    server.close();
+    server.closeAllConnections?.();
+  }, 1000);
+}
+async function loginStart(siteArg, flags = {}) {
   const site = siteOrigin(siteArg);
   const secret = randomBytes(32).toString('hex');
   const code = sha256(secret);
   if (flags.data && flags['staging-data']) throw new Fail('--data と --staging-data は同時に指定できません。ステージングのデータを変えるなら --staging-data だけを付けてください');
   if (flags.files && !flags['staging-data']) throw new Fail('--files には --staging-data も必要です');
   const scope = flags.files ? 'staging_data_files' : flags['staging-data'] ? 'staging_data' : flags.data ? 'deploy_data' : null;
-  writePrivate(PENDING, { site, secret, ...(scope ? { scope } : {}), created_at: new Date().toISOString() });
-  const url = scope ? `${site}/deploy-login?code=${code}&scope=${scope}` : `${site}/deploy-login?code=${code}`;
+  writePrivate(PENDING, { site, secret, ...(scope ? { scope } : {}), ...(flags.remote ? { remote: true } : {}), created_at: new Date().toISOString() });
+  let port;
+  if (!flags.remote) {
+    spawn(process.execPath, [fileURLToPath(import.meta.url)], { detached: true, stdio: 'ignore', env: { ...process.env, [LOGIN_LISTEN]: '1', APPBASE_NO_UPDATE_CHECK: '1' } }).unref();
+    for (let i = 0; i < 100 && !port; i++) {
+      await sleep(50);
+      const now = readJson(PENDING, null);
+      if (now?.secret === secret) port = now.port;
+    }
+    if (!port) {
+      rmSync(PENDING, { force: true });
+      throw new Fail('このパソコンで承認の結果を待ち受けられませんでした。ブラウザのない環境では appbase.mjs login --remote を使ってください');
+    }
+  }
+  const url = `${site}/deploy-login?code=${code}${scope ? `&scope=${scope}` : ''}${port ? `&port=${port}` : '&remote=1'}`;
   const extra = scope ? [SCOPES[scope].note] : [];
   say(
-    'ブラウザで次のアドレスを開き、AppBase にログインして「承認する」を押してください（10 分以内）:',
+    port
+      ? 'このパソコンのブラウザで次のアドレスを開き、AppBase にログインして「承認する」を押してください（10 分以内）:'
+      : 'ブラウザで次のアドレスを開き、AppBase にログインして「承認する」を押してください（10 分以内）:',
     `  ${url}`,
     `照合コード: ${code.slice(0, 4).toUpperCase()}-${code.slice(4, 8).toUpperCase()}（画面の照合コードと同じか確かめてください）`,
     ...extra,
+    port
+      ? 'ブラウザが別のパソコンにあるときは、このログインは完了しません。appbase.mjs login --remote を使ってください。'
+      : '注意: --remote のログインは、本番の操作に管理画面「端末のログイン」での許可が要ることがあります。ログインのあとに表示される案内を確かめてください。',
   );
   return { site, url };
 }
@@ -254,8 +314,16 @@ async function loginWait({ timeoutSeconds = 600 } = {}) {
   const pending = readJson(PENDING, null);
   if (!pending?.secret) throw new Fail('始めたログインがありません。appbase.mjs login-start <管理画面のURL> を実行してください');
   const until = Date.now() + timeoutSeconds * 1000;
+  let tried = null;
   while (Date.now() < until) {
-    const { status, data } = await call(pending.site, 'POST', '/token', { secret: pending.secret }, { allow: [428] });
+    // What the browser brought to this computer; without `--remote` nothing is asked before it.
+    const proof = pending.remote ? null : readJson(PENDING, null)?.proof;
+    if (!pending.remote && (!proof || proof === tried)) {
+      await sleep(300);
+      continue;
+    }
+    tried = proof;
+    const { status, data } = await call(pending.site, 'POST', '/token', { secret: pending.secret, ...(proof ? { proof } : {}) }, { allow: [428] });
     if (status === 200 && data?.token) {
       const creds = readJson(CREDENTIALS, { sites: {} });
       creds.sites ||= {};
@@ -271,10 +339,13 @@ async function loginWait({ timeoutSeconds = 600 } = {}) {
       writePrivate(CREDENTIALS, creds);
       rmSync(PENDING, { force: true });
       const scopeText = SCOPES[scope] ? `（範囲: ${SCOPES[scope].label}）` : '';
-      say(`ログインしました: ${data.user}（${data.tenant}）${scopeText}。${data.expires_at.slice(0, 10)} まで有効です。`);
+      say(
+        `ログインしました: ${data.user}（${data.tenant}）${scopeText}。${data.expires_at.slice(0, 10)} まで有効です。`,
+        ...(data.production === false ? ['このログインはまだ本番の操作ができません。本番への公開や本番データの書き出しの前に、管理画面の「端末のログイン」でこのログインの本番の操作を許可してください。'] : []),
+      );
       return;
     }
-    await new Promise((r) => setTimeout(r, 3000));
+    await sleep(pending.remote ? 3000 : 300);
   }
   throw new Fail('承認を待つ時間が過ぎました。appbase.mjs login をやり直してください');
 }
@@ -1925,18 +1996,19 @@ async function resetStaging(app, flags) {
 }
 
 async function main() {
+  if (process.env[LOGIN_LISTEN] === '1') return loginListen();
   const [command, ...rest] = process.argv.slice(2);
   const { args, flags } = parse(rest);
   switch (command) {
-    case 'login': loginStart(args[0] || flags.site || '', flags); return loginWait();
-    case 'login-start': loginStart(args[0] || flags.site || '', flags); return;
+    case 'login': await loginStart(args[0] || flags.site || '', flags); return loginWait();
+    case 'login-start': await loginStart(args[0] || flags.site || '', flags); return;
     case 'login-wait': return loginWait({ timeoutSeconds: Number(flags.timeout || 600) });
     case 'logout': return logout(flags);
     case 'whoami': {
       const site = currentSite(flags);
       const { data } = await call(site, 'GET', '/me', undefined, { token: tokenFor(site) });
       const scopeLabel = SCOPES[data.scope]?.label ?? '公開のみ';
-      const access = data.login_id ? `、ログイン ID: ${data.login_id.slice(0, 8)}、本番データ操作: ${data.prod_app ?? 'オフ'}` : '';
+      const access = data.login_id ? `、ログイン ID: ${data.login_id.slice(0, 8)}、${typeof data.production === 'boolean' ? `本番の操作: ${data.production ? '許可' : '未許可'}、` : ''}本番データ操作: ${data.prod_app ?? 'オフ'}` : '';
       return say(`${data.name ?? data.user}（${data.user}）、会社: ${data.tenant}、サービス: ${data.service}、承認時の範囲: ${scopeLabel}${access}、ログインの期限: ${data.expires_at}`);
     }
     case 'apps': {
