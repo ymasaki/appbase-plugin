@@ -1467,13 +1467,46 @@ async function rerunTests(app, flags) {
   say(`テストを流し直しています（ソース ${data?.source_id || '-'}、エンジン ${data?.engine_commit || '-'}）。appbase.mjs status ${app} で結果を確かめてください。`);
 }
 
+const CURSOR_RE = /^[A-Za-z0-9_-]+$/;
+const APP_ID_LIST_RE = /^[a-z][a-z0-9_]{0,39}$/;
+
+function validateListCursor(cursor) {
+  return typeof cursor === 'string' && cursor.length <= 2048 && CURSOR_RE.test(cursor);
+}
+
+function validateAppsPage(data, prefix, catalog, cursor) {
+  if (!Array.isArray(data?.apps) || data.apps.length > 20) {
+    throw new Fail('一覧の応答が正しくありません。全件取得は完了していません');
+  }
+  // An older server has at most 20 registrations. Filter/sort that one bounded page locally.
+  const legacy = data.catalog_id == null || data.catalog_id === 'legacy';
+  if (legacy && cursor) throw new Fail('登録の版が変わりました。先頭から一覧を取得してください');
+  const revision = data.catalog_id || 'legacy';
+  if (catalog !== undefined && catalog !== revision) {
+    throw new Fail('登録の版が変わりました。ここまでの一覧は全件取得済みではありません');
+  }
+  const apps = legacy
+    ? data.apps.filter((a) => a.app?.startsWith(prefix)).sort((a, b) => (a.app < b.app ? -1 : a.app > b.app ? 1 : 0))
+    : data.apps;
+  return { legacy, revision, apps };
+}
+
+function nextAppsCursor(data, legacy, apps, cursor) {
+  const next = data.next_cursor;
+  if (next == null) return null;
+  if (legacy || !apps.length || !validateListCursor(next) || next === cursor) {
+    throw new Fail('一覧の継続情報が正しくありません。全件取得は完了していません');
+  }
+  return next;
+}
+
 async function listApps(flags) {
   const site = currentSite(flags);
   const token = tokenFor(site);
   const prefix = flags.prefix || '';
   if (!/^[a-z0-9_]{0,40}$/.test(prefix)) throw new Fail('--prefix はアプリIDの先頭40文字以内で指定してください');
   let cursor = flags.after;
-  if (cursor && (typeof cursor !== 'string' || cursor.length > 2048 || !/^[A-Za-z0-9_-]+$/.test(cursor))) throw new Fail('--after が正しくありません');
+  if (cursor && !validateListCursor(cursor)) throw new Fail('--after が正しくありません');
   let catalog;
   let last = '';
   let count = 0;
@@ -1482,27 +1515,22 @@ async function listApps(flags) {
     if (prefix) query.set('prefix', prefix);
     if (cursor) query.set('cursor', cursor);
     const { data } = await call(site, 'GET', `/apps?${query}`, undefined, { token });
-    if (!Array.isArray(data?.apps) || data.apps.length > 20) throw new Fail('一覧の応答が正しくありません。全件取得は完了していません');
-    // An older server has at most 20 registrations. Filter/sort that one bounded page locally.
-    const legacy = data.catalog_id == null || data.catalog_id === 'legacy';
-    if (legacy && cursor) throw new Fail('登録の版が変わりました。先頭から一覧を取得してください');
-    const revision = data.catalog_id || 'legacy';
-    if (catalog !== undefined && catalog !== revision) throw new Fail('登録の版が変わりました。ここまでの一覧は全件取得済みではありません');
+    const { legacy, revision, apps } = validateAppsPage(data, prefix, catalog, cursor);
     catalog = revision;
-    const apps = legacy ? data.apps.filter((a) => a.app?.startsWith(prefix)).sort((a, b) => a.app < b.app ? -1 : a.app > b.app ? 1 : 0) : data.apps;
     for (const app of apps) {
-      if (typeof app.app !== 'string' || !/^[a-z][a-z0-9_]{0,39}$/.test(app.app) || !app.app.startsWith(prefix) || app.app <= last) throw new Fail('一覧の順序・検索範囲・重複が正しくありません。全件取得は完了していません');
+      if (typeof app.app !== 'string' || !APP_ID_LIST_RE.test(app.app) || !app.app.startsWith(prefix) || app.app <= last) {
+        throw new Fail('一覧の順序・検索範囲・重複が正しくありません。全件取得は完了していません');
+      }
       last = app.app;
       if (++count > 100000) throw new Fail('一覧が登録上限を超えています');
       say(`${app.app}: ${app.owner === 'you' ? 'あなたのアプリ' : '未使用（最初に公開した人がアプリオーナーになります）'}`);
     }
-    const next = data.next_cursor;
+    const next = nextAppsCursor(data, legacy, apps, cursor);
     if (next == null) {
       if (!count) say(prefix ? '条件に一致するアプリIDはありません。' : CREATION[data.creation] ? 'まだ自分のアプリはありません。' : '使えるアプリ ID はありません。運用者にアプリ ID の登録を依頼してください。');
       if (!prefix && CREATION[data.creation]) say(CREATION[data.creation]);
       return;
     }
-    if (legacy || !apps.length || typeof next !== 'string' || next.length > 2048 || !/^[A-Za-z0-9_-]+$/.test(next) || next === cursor) throw new Fail('一覧の継続情報が正しくありません。全件取得は完了していません');
     if (!flags.all) {
       say(`続き: appbase.mjs apps --after ${next}${prefix ? ` --prefix ${prefix}` : ''}`);
       return;
@@ -1608,6 +1636,82 @@ function findUnsafeJsonNumber(rawText) {
   return null;
 }
 
+function createExportSink(outPath, format) {
+  let tmpPath = null;
+  let fd = null;
+  let opened = false;
+  const write = (str) => {
+    if (fd === null) {
+      process.stdout.write(str);
+      return;
+    }
+    const buf = Buffer.from(str, 'utf8');
+    let offset = 0;
+    while (offset < buf.length) {
+      const n = writeSync(fd, buf, offset, buf.length - offset);
+      if (n <= 0) throw new Error('short write');
+      offset += n;
+    }
+  };
+  return {
+    ensureOpen() {
+      if (opened) return;
+      if (outPath) {
+        tmpPath = join(dirname(outPath), `.appbase-export-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
+        fd = openSync(tmpPath, 'wx', 0o600);
+      }
+      write(format === 'csv' ? '\uFEFFid,data\r\n' : '[');
+      opened = true;
+    },
+    write,
+    commit(total, displayOut) {
+      if (format === 'json') write(total === 0 ? ']\n' : '\n]\n');
+      if (fd !== null) {
+        closeSync(fd);
+        fd = null;
+        renameSync(tmpPath, outPath);
+        tmpPath = null;
+        say(`書き出しました: ${displayOut}（${total} 件）`);
+      }
+    },
+    abort() {
+      if (fd !== null) {
+        try { closeSync(fd); } catch {}
+        fd = null;
+      }
+      if (tmpPath) {
+        try { rmSync(tmpPath, { force: true }); } catch {}
+      }
+    },
+  };
+}
+
+function validateExportPage(data, text) {
+  const unsafeNum = findUnsafeJsonNumber(text);
+  if (unsafeNum !== null) {
+    const kind = unsafeNum.reason === 'non_finite' ? '扱えない数値' : '正確に扱えない大きな整数';
+    throw new Fail(`JavaScript で${kind}（${unsafeNum.token}）が含まれているため書き出せません。ローカル CLI（appbase export）または API の生応答をご利用ください`);
+  }
+  const validRecords = Array.isArray(data?.records)
+    && data.records.every((r) => Boolean(r) && typeof r === 'object' && !Array.isArray(r) && typeof r.id === 'string' && r.id.length > 0);
+  if (!data || typeof data !== 'object' || Array.isArray(data) || !validRecords || typeof data.has_more !== 'boolean') {
+    throw new Fail('エクスポート応答の形式が正しくありません');
+  }
+}
+
+function formatExportBatch(records, format, totalBefore) {
+  if (!records.length) return '';
+  if (format === 'csv') {
+    return records.map(({ id, revision, created_at, updated_at, ...rest }) => `${csvField(id)},${csvField(JSON.stringify(rest))}\r\n`).join('');
+  }
+  let buf = '';
+  for (let i = 0; i < records.length; i++) {
+    buf += totalBefore + i === 0 ? '\n' : ',\n';
+    buf += `  ${JSON.stringify(records[i], null, 2).replaceAll('\n', '\n  ')}`;
+  }
+  return buf;
+}
+
 async function exportData(app, flags) {
   if (!app || !/^[a-z][a-z0-9_]{0,62}$/.test(app)) {
     throw new Fail('使い方: appbase.mjs export <アプリID> --table <テーブルID> [--env staging|prod] [--format json|csv] [--out <パス>]');
@@ -1623,32 +1727,8 @@ async function exportData(app, flags) {
 
   const site = currentSite(flags);
   const token = tokenFor(site);
-  const outPath = flags.out ? resolve(flags.out) : null;
-  let tmpPath = null;
-  let fd = null;
+  const sink = createExportSink(flags.out ? resolve(flags.out) : null, format);
   let total = 0;
-  const writeChunk = (str) => {
-    if (fd !== null) {
-      const buf = Buffer.from(str, 'utf8');
-      let offset = 0;
-      while (offset < buf.length) {
-        const n = writeSync(fd, buf, offset, buf.length - offset);
-        if (n <= 0) throw new Error('short write');
-        offset += n;
-      }
-    } else {
-      process.stdout.write(str);
-    }
-  };
-  const openSink = () => {
-    if (outPath) {
-      tmpPath = join(dirname(outPath), `.appbase-export-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
-      fd = openSync(tmpPath, 'wx', 0o600);
-    }
-    if (format === 'csv') writeChunk('\uFEFFid,data\r\n');
-    else writeChunk('[');
-  };
-  let opened = false;
   let after = null;
   try {
     for (let page = 0; page < 10000; page++) {
@@ -1661,50 +1741,13 @@ async function exportData(app, flags) {
       } catch (e) {
         throw withDataScopeHint(site, e);
       }
-      const unsafeNum = findUnsafeJsonNumber(text);
-      if (unsafeNum !== null) {
-        if (unsafeNum.reason === 'non_finite') {
-          throw new Fail(`JavaScript で扱えない数値（${unsafeNum.token}）が含まれているため書き出せません。ローカル CLI（appbase export）または API の生応答をご利用ください`);
-        }
-        throw new Fail(`JavaScript で正確に扱えない大きな整数（${unsafeNum.token}）が含まれているため書き出せません。ローカル CLI（appbase export）または API の生応答をご利用ください`);
-      }
-      if (!data || typeof data !== 'object' || Array.isArray(data)
-        || !Array.isArray(data.records) || typeof data.has_more !== 'boolean'
-        || !data.records.every((r) => Boolean(r) && typeof r === 'object' && !Array.isArray(r) && typeof r.id === 'string' && r.id.length > 0)
-      ) {
-        throw new Fail('エクスポート応答の形式が正しくありません');
-      }
-      if (!opened) {
-        openSink();
-        opened = true;
-      }
-      if (format === 'csv') {
-        if (data.records.length > 0) {
-          let buf = '';
-          for (const { id, revision, created_at, updated_at, ...rest } of data.records) {
-            buf += `${csvField(id)},${csvField(JSON.stringify(rest))}\r\n`;
-          }
-          writeChunk(buf);
-        }
-      } else if (data.records.length > 0) {
-        let buf = '';
-        for (const record of data.records) {
-          buf += total === 0 ? '\n' : ',\n';
-          buf += `  ${JSON.stringify(record, null, 2).replaceAll('\n', '\n  ')}`;
-          total++;
-        }
-        writeChunk(buf);
-      }
-      if (format === 'csv') total += data.records.length;
+      validateExportPage(data, text);
+      sink.ensureOpen();
+      const batch = formatExportBatch(data.records, format, total);
+      if (batch) sink.write(batch);
+      total += data.records.length;
       if (!data.has_more) {
-        if (format === 'json') writeChunk(total === 0 ? ']\n' : '\n]\n');
-        if (fd !== null) {
-          closeSync(fd);
-          fd = null;
-          renameSync(tmpPath, outPath);
-          tmpPath = null;
-          say(`書き出しました: ${flags.out}（${total} 件）`);
-        }
+        sink.commit(total, flags.out);
         return;
       }
       const next = data.next_after;
@@ -1715,13 +1758,7 @@ async function exportData(app, flags) {
     }
     throw new Fail('エクスポートのページ数が上限を超えました');
   } catch (e) {
-    if (fd !== null) {
-      try { closeSync(fd); } catch {}
-      fd = null;
-    }
-    if (tmpPath) {
-      try { rmSync(tmpPath, { force: true }); } catch {}
-    }
+    sink.abort();
     throw e;
   }
 }
@@ -1920,6 +1957,29 @@ function confirmedRefusal(e) {
     && (e.status !== 409 || ['conflict', 'not_restorable', 'staging_not_active', 'production_not_active', 'app_deleted', 'aborted'].includes(e.code));
 }
 
+function validateEditResponse(data, dryRun, changes) {
+  const validIds = Array.isArray(data?.ids)
+    && data.ids.length === changes.length
+    && data.ids.every((id, i) => typeof id === 'string' && id === changes[i].id);
+  if (data?.dry_run !== dryRun || data.count !== changes.length || !validIds || typeof data.request_id !== 'string') {
+    throw new Fail('応答の形式が正しくありません');
+  }
+}
+
+function formatEditFailure(e, { env, app, table, site, dryRun, start, changes }) {
+  const kept = dryRun || !start ? '' : `\n1〜${start}件目は反映済みです。`;
+  if (!dryRun && !confirmedRefusal(e)) {
+    const range = `${start + 1}〜${start + changes.length}件目`;
+    const sent = changes.map((c) => `  ${c.op} ${c.id}`).join('\n');
+    return new Fail(`${range}は反映されたか分かりません。このファイルは送り直さず、次の ID が appbase.mjs export ${app} --table ${table} --env ${env} --site ${site} にどう出るかで確かめてください:\n${sent}${kept}`);
+  }
+  const index = e.details?.index;
+  const where = Number.isInteger(index) && start ? `\nファイルの ${start + index + 1} 件目です` : '';
+  const resume = kept ? `続きは ${start + 1} 件目から送ってください（同じファイルをそのまま送り直さないでください）` : '';
+  const err = env === 'prod' ? e : withDataScopeHint(site, e, '--staging-data');
+  return new Fail(`${err.message}${where}${kept}${resume}`);
+}
+
 async function editRows(env, [app, ...rest], flags) {
   if (!app || !/^[a-z][a-z0-9_]{0,62}$/.test(app) || !flags.file || rest.length
     || Object.keys(flags).some((key) => !['env', 'table', 'file', 'dry-run', 'site'].includes(key))) {
@@ -1938,23 +1998,9 @@ async function editRows(env, [app, ...rest], flags) {
     let data;
     try {
       ({ data } = await call(site, 'POST', `/apps/${app}/${env}/tables/${table}/changes`, { changes, dry_run: dryRun }, { token, api: DATA_API }));
-      if (data?.dry_run !== dryRun || data.count !== changes.length || !Array.isArray(data.ids)
-        || data.ids.length !== changes.length || data.ids.some((id, i) => typeof id !== 'string' || id !== changes[i].id)
-        || typeof data.request_id !== 'string') {
-        throw new Fail('応答の形式が正しくありません');
-      }
+      validateEditResponse(data, dryRun, changes);
     } catch (e) {
-      const kept = dryRun || !start ? '' : `\n1〜${start}件目は反映済みです。`;
-      if (!dryRun && !confirmedRefusal(e)) {
-        const range = `${start + 1}〜${start + changes.length}件目`;
-        const sent = changes.map((c) => `  ${c.op} ${c.id}`).join('\n');
-        throw new Fail(`${range}は反映されたか分かりません。このファイルは送り直さず、次の ID が appbase.mjs export ${app} --table ${table} --env ${env} --site ${site} にどう出るかで確かめてください:\n${sent}${kept}`);
-      }
-      const index = e.details?.index;
-      const where = Number.isInteger(index) && start ? `\nファイルの ${start + index + 1} 件目です` : '';
-      const resume = kept ? `続きは ${start + 1} 件目から送ってください（同じファイルをそのまま送り直さないでください）` : '';
-      const err = env === 'prod' ? e : withDataScopeHint(site, e, '--staging-data');
-      throw new Fail(`${err.message}${where}${kept}${resume}`);
+      throw formatEditFailure(e, { env, app, table, site, dryRun, start, changes });
     }
     ids.push(...data.ids);
     if (data.request_id) requestIds.push(data.request_id);
