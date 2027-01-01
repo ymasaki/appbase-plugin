@@ -101,6 +101,49 @@ function transientResponse(status: number, json?: ErrorResponse): boolean {
     (status === 503 && (json === undefined || json?.error === "publishing" || json?.error === "control_unavailable"));
 }
 
+let knownRelease: string | undefined;
+let releaseNotice: HTMLDialogElement | undefined;
+function showReleaseNotice(): void {
+  if (typeof document === "undefined" || !document.body || releaseNotice?.isConnected) return;
+  const notice = document.createElement("dialog");
+  notice.id = "appbase-release-notice";
+  notice.open = true;
+  notice.setAttribute("role", "status");
+  notice.setAttribute("aria-label", "新しいバージョンが公開されました");
+  Object.assign(notice.style, {
+    position: "fixed", top: "16px", left: "16px", right: "16px", bottom: "auto",
+    margin: "0 auto", width: "calc(100% - 32px)", maxWidth: "32rem",
+    boxSizing: "border-box", zIndex: "2147483647",
+  });
+  const message = document.createElement("p");
+  message.textContent = "新しいバージョンが公開されました。入力中の内容を保存してから再読み込みしてください。";
+  const reload = document.createElement("button");
+  reload.type = "button";
+  reload.textContent = "再読み込み";
+  reload.addEventListener("click", () => location.reload());
+  const close = document.createElement("button");
+  close.type = "button";
+  close.textContent = "閉じる";
+  close.addEventListener("click", () => {
+    notice.remove();
+    if (releaseNotice === notice) releaseNotice = undefined;
+  });
+  notice.append(message, reload, close);
+  document.body.append(notice);
+  releaseNotice = notice;
+}
+
+function observeRelease(res: Response): void {
+  const tag = res.headers?.get("X-AppBase-Release")?.trim();
+  if (!tag) return;
+  if (knownRelease === undefined) {
+    knownRelease = tag;
+  } else if (knownRelease !== tag) {
+    knownRelease = tag;
+    showReleaseNotice();
+  }
+}
+
 // Monotonic where there is one: a changed wall clock must not stretch the window.
 const clock = () => globalThis.performance?.now?.() ?? Date.now();
 
@@ -308,6 +351,7 @@ async function request<T>(method: "GET" | "POST", path: string, body?: unknown):
       if (reading && await waitForRetry(started, attempt)) continue;
       throw error;
     }
+    observeRelease(res);
     if (res.status === 401) {
       await signInAgain(reconnected);
       if (!reading) {
