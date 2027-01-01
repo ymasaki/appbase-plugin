@@ -26,6 +26,7 @@ import {
 } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { basename, dirname, extname, join, parse, relative, resolve, sep } from 'node:path';
+import { misdirected, otherAddress } from './address.mjs';
 
 const API = '/knowledge-api/v1';
 const MAX_DOC_BYTES = 10 * 1024 * 1024;
@@ -40,6 +41,8 @@ const CONFIG_DIR = process.env.APPBASE_CONFIG_DIR || join(homedir(), '.config', 
 const CREDS_PATH = join(CONFIG_DIR, 'knowledge.json');
 
 class Fail extends Error {}
+/** For a fetch of the console: says so when its address is another one now. */
+const moved = (site) => (e) => { throw misdirected(e) ? new Fail(otherAddress(site, 421, 'appbase-kb.mjs login')) : e; };
 const sha256 = (buf) => createHash('sha256').update(buf).digest('hex');
 
 function parseArgs(argv) {
@@ -125,13 +128,14 @@ async function reqJson(creds, method, path, body) {
     method,
     headers,
     body: payload,
-  });
+  }).catch(moved(creds.site));
   const text = await res.text();
   let json = null;
   try { json = text ? JSON.parse(text) : null; } catch {}
   if (!res.ok) {
     const msg = json?.message || json?.error || text || `HTTP ${res.status}`;
-    const err = new Fail(`${method} ${path} failed (${res.status}): ${msg}`);
+    const other = json ? null : otherAddress(creds.site, res.status, 'appbase-kb.mjs login');
+    const err = new Fail(other || `${method} ${path} failed (${res.status}): ${msg}`);
     err.status = res.status;
     err.body = json;
     throw err;
@@ -604,7 +608,7 @@ async function cmdLoginBrowser(siteRaw, opts) {
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
       body: JSON.stringify({ code }),
       redirect: 'error',
-    });
+    }).catch(moved(cleanSite));
     const text = await res.text();
     let json = null;
     try { json = text ? JSON.parse(text) : null; } catch {}
@@ -614,7 +618,8 @@ async function cmdLoginBrowser(siteRaw, opts) {
       return;
     }
     if (res.status !== 404) {
-      throw new Fail(`ログイン承認の交換に失敗しました（${res.status}）: ${json?.message || text}`);
+      const other = json ? null : otherAddress(cleanSite, res.status, 'appbase-kb.mjs login');
+      throw new Fail(other || `ログイン承認の交換に失敗しました（${res.status}）: ${json?.message || text}`);
     }
     await new Promise((r) => setTimeout(r, pollMs));
   }

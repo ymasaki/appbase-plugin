@@ -72,7 +72,7 @@ agy plugin install https://github.com/ymasaki/appbase-plugin
 
 ## 使い方
 
-1. 「AppBase にログインして。管理画面は <管理画面のURL>/ です」と頼む → 表示されたアドレスをブラウザで開き、照合コードを確かめて「承認する」。
+1. 「AppBase にログインして。管理画面は <管理画面のURL>/ です」と頼む → 表示されたアドレスをブラウザで開き、照合コードを確かめて「承認する」を押す。
 2. 「AppBase で経費の申請と承認ができるアプリを作って。アプリ ID は expense_request」と頼む。
 3. 「ステージングに出して」→ 表示されたアドレスをブラウザで開いて試す。直したいところを伝えて、また出してもらう。
 4. 「本番に出して」。うまくいかなければ「一つ前に戻して」。
@@ -89,7 +89,7 @@ codex plugin remove appbase@appbase          # Codex
 agy plugin uninstall appbase                 # Antigravity
 ```
 
-端末のログインは、管理画面の「アカウント設定」→「端末のログイン」で取り消せます。
+端末のログインは、管理画面の左下の自分の名前から「アカウント」→「端末のログイン」で取り消せます。
 保存された資格情報は `~/.config/appbase/credentials.json` です。
 
 ## 中身

@@ -1753,3 +1753,40 @@ test('export json preserves U+2028 and U+2029 inside string values', async () =>
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('an address that is not the console\'s any more says so, and a refusal of AppBase keeps its own words', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'moved-')));
+  let answer;
+  const srv = createServer((req, res) => {
+    req.resume();
+    res.writeHead(answer.status, { 'Content-Type': answer.type });
+    res.end(answer.body);
+  });
+  try {
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const site = 'http://127.0.0.1:' + srv.address().port;
+    const saved = JSON.stringify({ default: site, default_site: site, sites: { [site]: { token: TOKEN } } });
+    for (const name of ['credentials.json', 'knowledge.json']) writeFileSync(join(dir, name), saved);
+    const env = { ...process.env, APPBASE_CONFIG_DIR: dir, APPBASE_SITE: site, APPBASE_ALLOW_HTTP: '1' };
+    const script = (name, ...args) => run(process.execPath, [join(plugin, 'skills/appbase/scripts', name), ...args], { env });
+    writeFileSync(join(dir, 'pending-login.json'), JSON.stringify({ site, secret: 'a'.repeat(64), remote: true }));
+    const commands = [['appbase.mjs', 'whoami'], ['appbase.mjs', 'login-wait'], ['appbase-kb.mjs', 'spaces'], ['appbase-kb.mjs', 'login', site]];
+    for (const [status, body] of [[421, 'unknown host'], [421, ''], [400, '<html>400 Bad Request</html>']]) {
+      answer = { status, type: 'text/html', body };
+      for (const [name, ...args] of commands) {
+        await assert.rejects(script(name, ...args), (e) => {
+          assert.ok(e.stderr.includes(`${site} は、今の管理画面のアドレスではないようです（HTTP ${status}）`), e.stderr);
+          assert.ok(e.stderr.includes(`${name} login <管理画面のURL>`), e.stderr);
+          return true;
+        });
+      }
+    }
+    answer = { status: 400, type: 'application/json', body: JSON.stringify({ error: { code: 'invalid_request', message: '入力が違います' } }) };
+    await assert.rejects(script('appbase.mjs', 'whoami'), (e) => /入力が違います/.test(e.stderr) && !/アドレス/.test(e.stderr));
+    answer = { status: 500, type: 'text/plain', body: 'down' };
+    await assert.rejects(script('appbase.mjs', 'whoami'), (e) => /HTTP 500/.test(e.stderr) && !/アドレス/.test(e.stderr));
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -52,6 +52,7 @@ import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
+import { misdirected, otherAddress } from './address.mjs';
 import { dev, Fail, runTests, trustedBuild } from './local.mjs';
 
 const SKILL = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -200,6 +201,7 @@ async function call(site, method, path, body, { token, allow = [], api = API } =
   try {
     response = await fetch(`${site}${api}${path}`, { method, headers, body: payload, redirect: 'error' });
   } catch (e) {
+    if (misdirected(e)) throw Object.assign(new Fail(otherAddress(site, 421, 'appbase.mjs login')), { status: 421 });
     throw new Fail(`${site} に接続できませんでした（${e.cause?.code || e.message}）`);
   }
   let text;
@@ -218,7 +220,7 @@ async function call(site, method, path, body, { token, allow = [], api = API } =
     error.code = data?.error?.code;
     throw error;
   }
-  const message = data?.error?.message || `HTTP ${response.status}`;
+  const message = data?.error?.message || otherAddress(site, response.status, 'appbase.mjs login') || `HTTP ${response.status}`;
   const error = new Fail(message);
   error.status = response.status;
   error.code = data?.error?.code;
@@ -2011,7 +2013,7 @@ async function editRows(env, [app, ...rest], flags) {
     return;
   }
   say(`${envName(env)}の ${table} を ${ids.length} 件変更しました: ${app}`, ...ids.map((id) => `  ${id}`));
-  if (requestIds.length) say('管理画面の「一括で戻す」で使うリクエスト ID:', ...requestIds.map((id) => `  ${id}`));
+  if (requestIds.length) say('管理画面のアプリの「データ」→「一括で戻す」で使うリクエスト ID:', ...requestIds.map((id) => `  ${id}`));
 }
 
 const RESET_ACTIVE_STATES = new Set(['requested', 'stopping', 'purging', 'restoring']);

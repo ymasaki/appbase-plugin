@@ -23,7 +23,7 @@ AppBase のクラウドで、アプリを検査・ステージング・本番・
 | 503 | `advisories_unavailable`・`sources_not_available`・`source_docs_not_available` | 脆弱性のデータベースに照合できなかった、オンラインソースビルドが未有効、またはアプリ文書の保存準備が未完了。何も公開していない |
 | 410 | `expired`・`upload_expired`・`candidate_expired` | 承認・アップロード・ビルド候補（24 時間）の期限切れ |
 | 413 / 415 | `too_large` / `json_required` | 本文が大きすぎる / JSON でない |
-| 421 | なし | 管理画面のホスト以外 |
+| 421 | なし | 管理画面のホスト以外。会社の管理画面のアドレスが変わった後に、前のアドレスを使ったときも返る |
 | 428 | `pending` / `confirmation_required` | まだ承認されていない・承認と組になる `proof` がない／違う / 本番の確認（`confirm_production`）がない |
 | 429 | `too_many_terminals`・`too_many_uploads`・`too_many_candidates` | 有効な端末（20）・未使用のアップロード（10）・有効期限（24 時間）内のビルド候補（20）が多すぎる |
 | 504 | `build_timeout` / なし | クラウドビルドの時間切れ、または 29 秒で応答が打ち切られた（`stage` 等は**結果不明**のため `GET /apps/{app}` で確かめる） |
@@ -52,7 +52,7 @@ DELETE /token      このトークンを取り消す（ログアウト）→ 204
 GET /me            → {"user", "name", "tenant", "service", "login_id", "production": true | false, "prod_app": string|null, "expires_at", "scope"?: "deploy_data" | "staging_data" | "staging_data_files"}
 ```
 
-**本番の操作**: `production` が `false` のログイン（`remote=1` で承認したもの）は、本番への公開（`promote`）、本番を戻す（`rollback` の `env=prod`）、本番の操作の `resume`・`cancel`、`prod` の `export`（本番データ操作 `prod_app` を許可したアプリを除く）、`prod` の `logs` が 403 `production_not_allowed` になる。ステージングの操作は変わらない。本人が管理画面の「アカウント設定」→「端末のログイン」で、`login_id` の行のメニュー「本番の操作を許可する」を選ぶと `true` になり、同じメニューで取り消せる。許可はそのログインの期限か取り消しまで続く。`port` 付きで承認したログインは最初から `true`。
+**本番の操作**: `production` が `false` のログイン（`remote=1` で承認したもの）は、本番への公開（`promote`）、本番を戻す（`rollback` の `env=prod`）、本番の操作の `resume`・`cancel`、`prod` の `export`（本番データ操作 `prod_app` を許可したアプリを除く）、`prod` の `logs` が 403 `production_not_allowed` になる。ステージングの操作は変わらない。本人が管理画面の左下の自分の名前から「アカウント」→「端末のログイン」で、`login_id` の行のメニュー「本番の操作を許可する」を選ぶと `true` になり、同じメニューで取り消せる。許可はそのログインの期限か取り消しまで続く。`port` 付きで承認したログインは最初から `true`。
 
 ## アプリと状態
 
