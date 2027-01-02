@@ -28,8 +28,11 @@
 ```json
 {
   "features": [
-    { "function": "submitOrder", "name": "注文を確定する", "description": "入力した注文を倉庫へ回す", "group": "受注する" },
-    { "function": "listOrders", "name": "注文を見る", "description": "注文の一覧と出荷の状況を確かめる", "group": "確認する" }
+    { "function": "submitOrder", "name": "注文を確定する", "description": "入力した注文を倉庫へ回す", "group": "受注する",
+      "effect": "final", "hint": "先に listOrders で内容を確かめ、その id を渡す",
+      "input": { "type": "object", "required": ["id"], "properties": { "id": { "type": "string", "title": "注文の id" } } } },
+    { "function": "listOrders", "name": "注文を見る", "description": "注文の一覧と出荷の状況を確かめる", "group": "確認する",
+      "effect": "read", "input": { "type": "object" } }
   ]
 }
 ```
@@ -37,6 +40,8 @@
 - `name` は利用者がすることを「〜を〜する」の形で書きます（40文字まで）。関数名や英語の処理名にしません。
 - `description` は何のために使うかを1文で書きます（省略可、100文字まで）。`group` は目的のまとまりで、同じ言葉を書いた機能が並びます（省略可、20文字まで）。1つのアプリで2〜5種類にします。
 - `actions` と `reads` の関数には、必ず名前を付けます。関数を足す・消す・名前を変えるときは `features` も一緒に直します。名前のない関数や、もうない関数の名前があると、`test` と `check` がその関数名を示して失敗し、本番へ出せません（テストのあるアプリ）。
+
+`effect`・`hint`・`input` と、アプリの `guide` は、社員の AI に向けた説明です。[AI から使うための説明](ai.md) に従って必ず書きます。
 
 `app.json` の最小例です。定期実行を使わない場合は `schedules` を省けます。
 

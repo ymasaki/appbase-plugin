@@ -671,7 +671,12 @@ test('login, create, check, stage, production confirmation and an unknown result
     update(named,{icon:'icon.svg',name:'名'.repeat(24000)});
     writeFileSync(join(named,'ui/public/icon.svg'),'<svg/>');
     const checks = state.seen.filter((s) => s === 'POST /_deploy/v1/check').length;
-    assert.match((await cli('check', join(home, 'named'))).stdout, /事前の検査は省きます/);
+    await assert.rejects(run(process.execPath, [script, 'check', named], {
+      env: { ...env, APPBASE_ENGINE: join(home, 'missing-engine') }, cwd: home,
+    }), (e) => {
+      assert.match(e.stderr, /説明.*APPBASE_ENGINE/);
+      return true;
+    });
     assert.equal(state.seen.filter((s) => s === 'POST /_deploy/v1/check').length, checks);
 
     // Nothing outside the app is read or sent: links at the start, in between and below.
@@ -1299,11 +1304,12 @@ test('app docs: template, check, stage, status, promote gate, pull', async () =>
     rmSync(join(app, 'docs/link.md'));
     assert.equal(state.seen.length, seenBeforeBad, 'invalid docs/ must fail locally before API call');
 
-    // Over 60 KiB docs fall back to settings only /check without failing.
+    // Leave out large docs, keeping the server for the required description check.
     for (const i of [1, 2, 3]) writeFileSync(join(app, `docs/part${i}.md`), 'あ'.repeat(8000));
     const largeChk = (await cli('check', app)).stdout;
     assert.match(largeChk, /docs\/ が大きいため、ドキュメントの事前検査は省きます/);
     assert.equal(state.lastCheck.docs, undefined);
+    assert.ok(state.lastCheck.server);
     for (const i of [1, 2, 3]) rmSync(join(app, `docs/part${i}.md`));
     delete state.checkOverride;
 
@@ -1512,6 +1518,40 @@ test('app tests: tests/ in check, builds, status, promote, rerun and appbase.jso
     assert.equal(state.lastCheck.tests, undefined);
     assert.equal(typeof state.lastCheck.server, 'string');
     assert.ok(state.lastCheck.server.length > 0);
+
+    // No tests: require the same descriptions at 60 KiB and one byte beyond it.
+    const engine = join(home, 'engine.cjs');
+    writeFileSync(engine, `#!/usr/bin/env node
+const [command, dir] = process.argv.slice(2);
+if (command !== 'test' || dir !== process.env.EXPECT_DIR) process.exit(2);
+console.log('local test');
+if (!require(dir + '/app.json').guide) { console.error('guide がありません'); process.exit(1); }
+`, { mode: 0o755 });
+    const checkSize = (extra, binary = engine) => {
+      const minimal = JSON.stringify({ app: readFileSync(join(app, 'app.json'), 'utf8'), server: '' });
+      const size = 60 * 1024 - Buffer.byteLength(minimal) + extra;
+      return run(process.execPath, [script, 'check', app], { cwd: home,
+        env: { ...env, SERVER_SIZE: String(size), APPBASE_ENGINE: binary, EXPECT_DIR: realpathSync(app) } });
+    };
+    state.checkOverride = (b) => b.server && !JSON.parse(b.app).guide
+      ? { ok: false, errors: ['guide がありません'] } : { ok: true, app: 'demo_app' };
+    const { guide } = settings(app);
+    for (const extra of [0, 1]) {
+      const { stdout } = await checkSize(extra);
+      assert.equal(Boolean(state.lastCheck.server), extra === 0);
+      assert.equal(stdout.includes('local test'), extra === 1);
+      update(app, { guide: undefined });
+      await assert.rejects(checkSize(extra), (e) => {
+        assert.match(e.stdout + e.stderr, /guide がありません/);
+        assert.doesNotMatch(e.stdout, /検査に合格/);
+        return true;
+      });
+      update(app, { guide });
+    }
+    await assert.rejects(checkSize(1, join(home, 'missing-engine')), /説明.*APPBASE_ENGINE/);
+    state.checkOverride = () => ({ ok: true, tests: { state: 'not_run', reason: 'timeout' } });
+    await fails(['check', app], /説明.*確かめられません/);
+    delete state.checkOverride;
     renameSync(join(app, 'tests.bak'), join(app, 'tests'));
 
     // Refused locally, before anything is sent.

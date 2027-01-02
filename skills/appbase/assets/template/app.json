@@ -5,8 +5,21 @@
     { "id": "member", "name": "メンバー" },
     { "id": "admin", "name": "管理者" }
   ],
+  "guide": {
+    "purpose": "自分だけのメモを1つ残す",
+    "when": [
+      "前に残したメモを読みたい"
+    ],
+    "notes": [
+      "メモは1人1つで、ほかの人には見えない"
+    ]
+  },
   "features": [
-    { "function": "getMemo", "name": "メモを開く", "description": "保存したメモを読む", "group": "メモ" },
-    { "function": "saveMemo", "name": "メモを保存する", "description": "書いた内容を残す", "group": "メモ" }
+    { "function": "getMemo", "name": "メモを開く", "description": "保存したメモを読む", "group": "メモ",
+      "effect": "read", "hint": "メモの本文を返す。まだなければ空の文字列",
+      "input": {"type": "object"} },
+    { "function": "saveMemo", "name": "メモを保存する", "description": "書いた内容を残す", "group": "メモ",
+      "effect": "change", "hint": "前の本文は置き換わる。残したい内容は含めて渡す",
+      "input": {"type": "object", "required": ["text"], "properties": {"text": {"type": "string", "title": "本文", "maxLength": 1000}}} }
   ]
 }

@@ -777,33 +777,37 @@ async function check(dirArg, flags) {
   const hasTests = Object.keys(tests).length > 0;
   const withServer = { ...body, server };
   const withTests = hasTests ? { ...withServer, tests } : withServer;
-  let ok = true;
-  let testsFailed = false;
-  const settingsOnly = { app };
   const fits = (b) => Buffer.byteLength(JSON.stringify(b), 'utf8') <= MAX_JSON;
-  const sendBody = fits(withTests) ? withTests : fits(withServer) ? withServer : fits(body) ? body : (fits(settingsOnly) ? settingsOnly : null);
-  if (!sendBody) {
-    say('app.json が大きいため、事前の検査は省きます（公開のときに同じ検査が行われます）。');
-  } else {
-    if (hasTests && sendBody !== withTests) {
+  // Prefer checking exports over optional docs. Without the bundle /check only checks settings.
+  const sendBody = [withTests, withServer, { app, server }, body, { app }].find(fits);
+  if (!sendBody?.server) {
+    say('サーバー処理を含めると送信上限を超えるため、手元の test で関数の説明とテストを確かめます。');
+    const code = await runTests(dir).catch((e) => {
+      throw new Fail(`手元で関数の説明とテストを確認できませんでした。${e.message}`);
+    });
+    if (code !== 0) throw new Fail('関数の説明かテストに問題があります。上の結果を確認してください');
+  }
+  if (sendBody) {
+    if (hasTests && sendBody.server && !sendBody.tests) {
       say('テストを含めると大きすぎるため、check ではテストを流しません。stage のクラウドビルドの後に流れるので、結果は appbase.mjs status で確かめてください。');
     }
-    if (sendBody === settingsOnly && body !== settingsOnly) {
+    if (body.docs && !sendBody.docs) {
       say('docs/ が大きいため、ドキュメントの事前検査は省きます（stage のクラウドビルド時に検査されます）。');
     }
     const site = currentSite(flags);
     const { data } = await call(site, 'POST', '/check', sendBody, { token: tokenFor(site) });
     for (const e of data.errors || []) say(`エラー: ${e}`);
     for (const w of data.warnings || []) say(`注意: ${formatWarning(w)}`);
-    printDocCheck(data.doc_check);
-    ok = data.ok;
-    say(ok ? `app.json の検査に合格しました（${data.app}）。` : 'app.json の検査でエラーがありました。');
+    if (sendBody.docs || !body.docs) printDocCheck(data.doc_check);
     if (typeof data.publish_refusal === 'string') say(`注意: このままでは公開できません。${data.publish_refusal}`);
     printCheckTests(data.tests);
-    testsFailed = data.tests?.state === 'done' && data.tests.failed > 0;
+    if (!data.ok) throw new Fail('app.json を直してから、もう一度 check してください');
+    if (data.tests?.state === 'not_run') throw new Fail('関数の説明を確かめられませんでした。時間をおいて、もう一度 check してください');
+    if (data.tests?.state === 'done' && data.tests.failed > 0) throw new Fail('テストが失敗しました。サーバーの処理の誤りか、テストの期待が古いかを利用者に業務の言葉で確かめてから直してください');
+    say(`app.json の検査に合格しました（${data.app}）。`);
+  } else {
+    say('app.json が大きいため、クラウドでの事前検査は省きます。stage の結果を確かめてください。');
   }
-  if (!ok) throw new Fail('app.json を直してから、もう一度 check してください');
-  if (testsFailed) throw new Fail('テストが失敗しました。サーバーの処理の誤りか、テストの期待が古いかを利用者に業務の言葉で確かめてから直してください');
   say(`アイコン: ${icon}`);
 }
 
@@ -1369,7 +1373,7 @@ function reportTests(t, app) {
     say('テスト（ステージング）: オンラインソースのビルドではないため対象外');
   } else if (s.state === 'done') {
     say(`テスト（ステージング）: ${RESULT_TEXT[s.result] || s.result || '-'}（通過 ${s.passed} / 失敗 ${s.failed} / 不明 ${s.unknown}、${s.ran_at || '-'} に実行）`);
-    if (s.error === 'features_required') say('  app.json の features と関数が合っていません。appbase.mjs check で名前のない関数を確かめてください');
+    if (s.error === 'features_required') say('  app.json の features と関数が合っていません。appbase.mjs check で、名前や AI 向けの説明が足りない関数を確かめてください');
     printTestReport(s.report, '  ');
   } else {
     say(`テスト（ステージング）: ${TESTS_STATE[s.state] || s.state}`);
