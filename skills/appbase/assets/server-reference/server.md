@@ -153,24 +153,6 @@ return db.transaction(async tx => {
 
 ブラウザからのダウンロード（`GET /api/files/{id}`）は引き続き `downloads.file` の認可が必要です。ローカルは `Content-Disposition: attachment`・`X-Content-Type-Options: nosniff`・`Cache-Control: no-store` を返し、クラウドは中間応答（303 リダイレクト）に `X-Content-Type-Options: nosniff`・`Cache-Control: no-store` を、最終の S3 署名付き GET 応答に `Content-Disposition: attachment`・`Cache-Control: no-store` を付与します（XML 系は `application/octet-stream` で配信。S3 署名付き GET の仕様上、最終 S3 応答には `X-Content-Type-Options` は付きません）。
 
-## 定期実行からナレッジに書き出す
-
-管理者がスペースでアプリ、環境、定期実行 ID、書き出せるパスの先頭を許可し、実行メンバーにも書き込み権限があるときに使えます。別の保存先へ書き出すので DB トランザクションの外で呼びます。同じ内容の再送時は改訂が増えません。
-
-```ts
-import type { ScheduleContext } from "@appbase/sdk/server";
-
-export const schedules = {
-  async nightly({ knowledge }: ScheduleContext) {
-    const result = await knowledge.write({
-      space: "ops", path: "reports/summary.md", content: "# 集計結果\n\n本日の未処理はありません。",
-      message: "日次集計",
-    });
-    return { revision: result.revision, unchanged: result.unchanged };
-  },
-};
-```
-
 ## ログを残して調べる
 
 サーバー関数で `console.debug`・`log`・`info`・`warn`・`error` を使うと、1回の呼び出しごとに1件のログとして残る。失敗した呼び出しは、`console` を使わなくても残る。

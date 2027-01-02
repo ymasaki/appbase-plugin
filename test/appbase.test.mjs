@@ -1670,104 +1670,6 @@ test('new installs the template\'s packages without their install scripts', { sk
   }
 });
 
-test('knowledge push preserves UTF-8 content, size and digest on both upload paths', async () => {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'kb-push-')));
-  const requests = [];
-  const srv = createServer(async (req, res) => {
-    const chunks = [];
-    for await (const chunk of req) chunks.push(chunk);
-    requests.push({ path: req.url, body: JSON.parse(Buffer.concat(chunks).toString()) });
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ status: 'unchanged', doc_id: 'sample', rev: 1 }));
-  });
-  try {
-    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
-    const site = 'http://127.0.0.1:' + srv.address().port;
-    writeFileSync(join(dir, 'knowledge.json'), JSON.stringify({ default_site: site, sites: { [site]: { token: TOKEN } } }));
-    const push = (data) => {
-      const file = join(dir, 'local.md');
-      writeFileSync(file, data);
-      return run(process.execPath, [join(plugin, 'skills/appbase/scripts/appbase-kb.mjs'), 'push', file, 'team/remote.md'],
-        { env: { ...process.env, APPBASE_CONFIG_DIR: dir, APPBASE_SITE: site } });
-    };
-    await push('\uFEFF文書');
-    assert.equal(requests.pop().body.content, '文書');
-    for (const data of [Buffer.alloc(48 * 1024, 34), Buffer.from('文書'.repeat(16_384))]) {
-      await push(data);
-      const { path, body } = requests.pop();
-      assert.ok(path.endsWith('/uploads'));
-      assert.equal(body.content_sha256, sha(data));
-      assert.equal(body.size_bytes, data.length);
-    }
-    for (const [invalid, error] of [[0xff, /UTF-8/], [0, /NUL/]]) {
-      const bytes = Buffer.alloc(50 * 1024, 97);
-      bytes[bytes.length - 1] = invalid;
-      await assert.rejects(push(bytes), error);
-    }
-    assert.deepEqual(requests, []);
-  } finally {
-    await new Promise((resolve) => srv.close(resolve));
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('knowledge pull protects drafts modified or created during parallel fetch', async () => {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'kb-pull-race-')));
-  const out = join(dir, 'docs');
-  mkdirSync(out, { recursive: true });
-  const aBody = 'remote a\n';
-  const bBody = 'remote b\n';
-  const cOld = 'tracked c v1\n';
-  const cBody = 'remote c v2\n';
-  writeFileSync(join(out, 'c.md'), cOld);
-  writeFileSync(join(out, '.appbase-kb.json'), JSON.stringify({
-    version: 1,
-    files: { 'team/c.md': { doc_id: 'doc-c', space: 'team', path: 'c.md', rev: 1, content_sha256: sha(Buffer.from(cOld)) } },
-  }));
-  const srv = createServer((req, res) => {
-    const reply = (body) => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
-    if (req.url.includes('/tree?')) {
-      return reply({
-        items: [
-          { doc_id: 'doc-a', path: 'a.md', rev: 1, content_sha256: sha(Buffer.from(aBody)) },
-          { doc_id: 'doc-b', path: 'b.md', rev: 1, content_sha256: sha(Buffer.from(bBody)) },
-          { doc_id: 'doc-c', path: 'c.md', rev: 2, content_sha256: sha(Buffer.from(cBody)) },
-        ],
-      });
-    }
-    if (req.url.includes('/a.md')) {
-      return reply({ doc: { doc_id: 'doc-a', path: 'a.md', rev: 1, content_sha256: sha(Buffer.from(aBody)) }, content: aBody });
-    }
-    if (req.url.includes('/b.md')) {
-      // Simulate user creating b.md while fetch is in flight.
-      writeFileSync(join(out, 'b.md'), 'user new draft b\n');
-      return reply({ doc: { doc_id: 'doc-b', path: 'b.md', rev: 1, content_sha256: sha(Buffer.from(bBody)) }, content: bBody });
-    }
-    if (req.url.includes('/c.md')) {
-      // Simulate user editing tracked c.md while fetch is in flight.
-      writeFileSync(join(out, 'c.md'), 'user edited draft c\n');
-      return reply({ doc: { doc_id: 'doc-c', path: 'c.md', rev: 2, content_sha256: sha(Buffer.from(cBody)) }, content: cBody });
-    }
-    res.writeHead(404); res.end();
-  });
-  try {
-    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
-    const site = 'http://127.0.0.1:' + srv.address().port;
-    writeFileSync(join(dir, 'knowledge.json'), JSON.stringify({ default_site: site, sites: { [site]: { token: TOKEN } } }));
-    const res = await run(process.execPath, [join(plugin, 'skills/appbase/scripts/appbase-kb.mjs'), 'pull', 'team', out],
-      { env: { ...process.env, APPBASE_CONFIG_DIR: dir, APPBASE_SITE: site } });
-    assert.match(res.stdout, /pulled 1 file\(s\)/);
-    assert.match(res.stdout, /b\.md \(未追跡の既存ファイルを保護\)/);
-    assert.match(res.stdout, /c\.md \(手元で変更された未送信原稿を保護\)/);
-    assert.equal(readFileSync(join(out, 'a.md'), 'utf8'), aBody);
-    assert.equal(readFileSync(join(out, 'b.md'), 'utf8'), 'user new draft b\n');
-    assert.equal(readFileSync(join(out, 'c.md'), 'utf8'), 'user edited draft c\n');
-  } finally {
-    await new Promise((resolve) => srv.close(resolve));
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
 test('export json preserves U+2028 and U+2029 inside string values', async () => {
   const { srv, state, site } = await server();
   const home = mkdtempSync(join(tmpdir(), 'appbase-export-ls-'));
@@ -1805,12 +1707,12 @@ test('an address that is not the console\'s any more says so, and a refusal of A
   try {
     await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
     const site = 'http://127.0.0.1:' + srv.address().port;
-    const saved = JSON.stringify({ default: site, default_site: site, sites: { [site]: { token: TOKEN } } });
-    for (const name of ['credentials.json', 'knowledge.json']) writeFileSync(join(dir, name), saved);
+    const saved = JSON.stringify({ default: site, sites: { [site]: { token: TOKEN } } });
+    writeFileSync(join(dir, 'credentials.json'), saved);
     const env = { ...process.env, APPBASE_CONFIG_DIR: dir, APPBASE_SITE: site, APPBASE_ALLOW_HTTP: '1' };
     const script = (name, ...args) => run(process.execPath, [join(plugin, 'skills/appbase/scripts', name), ...args], { env });
     writeFileSync(join(dir, 'pending-login.json'), JSON.stringify({ site, secret: 'a'.repeat(64), remote: true }));
-    const commands = [['appbase.mjs', 'whoami'], ['appbase.mjs', 'login-wait'], ['appbase-kb.mjs', 'spaces'], ['appbase-kb.mjs', 'login', site]];
+    const commands = [['appbase.mjs', 'whoami'], ['appbase.mjs', 'login-wait']];
     for (const [status, body] of [[421, 'unknown host'], [421, ''], [400, '<html>400 Bad Request</html>']]) {
       answer = { status, type: 'text/html', body };
       for (const [name, ...args] of commands) {

@@ -127,22 +127,7 @@ node "<skill>/scripts/appbase.mjs" rollback <アプリID> --env prod --confirm-p
 
 社員の AI には要らない。スクリプトや別のシステムが読むときに行う。`server/index.ts` で `reads` を公開し、利用メンバーごとに返せる項目と行だけを返す。対象環境に公開後、[申請と読み取り](references/deploy.md) に従って `expose` で管理者に申請する。承認済みの関数を外部 API や MCP から呼び出せる。サーバーの処理が変われば再確認が要る。
 
-## 4c. テナント共通ナレッジベースを読み書きする
-
-会社全体で共有する Markdown ナレッジベース（スペース・目次・最大 10 MiB の長大文書）を参照・更新するときは [knowledge.md](references/knowledge.md) に従い `appbase-kb.mjs` を使う。
-
-```sh
-node "<skill>/scripts/appbase-kb.mjs" spaces
-node "<skill>/scripts/appbase-kb.mjs" tree <space>
-node "<skill>/scripts/appbase-kb.mjs" read <space>/<path>
-node "<skill>/scripts/appbase-kb.mjs" push <local-file.md> <space>/<path>
-node "<skill>/scripts/appbase-kb.mjs" pull <space[/prefix]> <local-dir>
-```
-
-- 新しいアプリを作るときは、テナントのナレッジベースから業務ルール・用語定義・KPI 定義を参照するか利用者に確認し、会社の前提に沿った 処理と画面 を作れる。
-- AI クライアント（MCP）からは `<サービスサイト URL>/knowledge-api/mcp`（読むだけ）でつなげる（管理者がナレッジ画面で MCP 連携を有効にしている場合）。
-
-## 4d. データを一括エクスポート・ステージング初期化する
+## 4c. データを一括エクスポート・ステージング初期化する
 
 利用者が「データを一括エクスポートしたい」「ステージング環境のテストデータを初期化したい」と頼んだときは、`login --data`（`scope=deploy_data`）で承認した端末から実行できる。ステージングだけなら `--staging-data` でもよい。本番データ操作を許可済みの端末では対象アプリの本番を書き出せるので、再ログインは不要。データの一括インポート（CSV/JSON）は管理画面の「データ」タブ（またはローカル CLI）で行う。
 

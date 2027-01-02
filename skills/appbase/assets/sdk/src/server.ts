@@ -237,12 +237,3 @@ export interface Context {
   properties: ServerProperties;
   people: ServerPeople;
 }
-
-/** Scheduled functions can write Markdown only to the spaces and paths granted by an administrator. */
-export interface ScheduleContext extends Context {
-  knowledge: {
-    write(doc: { space: string; path: string; content: string; message?: string }): Promise<{
-      id: string; revision: number; unchanged: boolean
-    }>;
-  };
-}
